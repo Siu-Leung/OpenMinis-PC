@@ -339,6 +339,84 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         }
     }
 
+    /// 安全读取沙箱附件：拒绝符号链接，并在同一文件描述符上检查大小后读取。
+    pub async fn read_sandbox_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let script = r#"import os, stat, sys
+from PIL import Image
+path, limit, max_pixels = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+root = '/var/minis/attachments'
+if os.path.dirname(path) != root:
+    raise ValueError('attachment is outside the publish root')
+name = os.path.basename(path)
+root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+try:
+    fd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=root_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('attachment is not a regular file')
+        if info.st_size <= 0:
+            raise ValueError('attachment is empty')
+        if info.st_size > limit:
+            raise ValueError('attachment exceeds size limit')
+        with os.fdopen(fd, 'rb', closefd=False) as handle:
+            image = Image.open(handle)
+            width, height = image.size
+            frames = getattr(image, 'n_frames', 1)
+            pixels = width * height
+            if width <= 0 or height <= 0 or pixels > max_pixels:
+                raise ValueError('attachment dimensions exceed limit')
+            if frames > 300 or pixels * frames > max_pixels * 2:
+                raise ValueError('animated attachment exceeds frame limit')
+            image.verify()
+            handle.seek(0)
+            data = handle.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError('attachment grew beyond size limit')
+            sys.stdout.buffer.write(data)
+    finally:
+        os.close(fd)
+finally:
+    os.close(root_fd)
+"#;
+        let mut cmd = Self::silent_command("wsl");
+        cmd.args([
+            "-d",
+            &self.distro_name,
+            "-u",
+            "root",
+            "--exec",
+            "python3",
+            "-c",
+            script,
+            path,
+            &max_bytes.to_string(),
+            "40000000",
+        ]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let output = timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| "读取沙箱附件超时".to_string())?
+            .map_err(|error| format!("启动沙箱附件读取失败: {}", error))?;
+        if !output.status.success() {
+            return Err(format!(
+                "读取沙箱附件失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let bytes = output.stdout;
+        if bytes.is_empty() {
+            return Err("附件文件为空".to_string());
+        }
+        if bytes.len() > max_bytes {
+            return Err(format!("附件超过大小限制: {} bytes", max_bytes));
+        }
+        Ok(bytes)
+    }
+
     /// 写入沙箱文件数据 (stdin 流式写入，避免 \\wsl$ UNC 在 WSL 休眠时阻塞)
     pub async fn write_sandbox_bytes(
         &self,

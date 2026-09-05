@@ -35,6 +35,7 @@ Linux Sandbox Environment & Working Directories:
   /var/minis/memory/      — Persistent memory storage (GLOBAL.md & daily logs).
   /var/minis/mounts/      — Mounted host folders (e.g. /var/minis/mounts/Minis).
 - Tooling Guidelines:
+  - Generated images: Save the real file directly under /var/minis/attachments, then call publish_image with that exact path. Do not merely print the path or try to open it through browser_use.
   - Python: Many PyPI wheels fail on musl aarch64/x86. Always prefer Alpine native packages: `apk add py3-numpy py3-pandas py3-matplotlib py3-pillow py3-requests py3-scipy`. Only use pip for pure-Python packages.
   - Matplotlib: You MUST call `import matplotlib; matplotlib.use('Agg')` BEFORE importing `pyplot` — there is no X11/Wayland display server in the sandbox.
   - Background processes: Must redirect stdout/stderr to avoid SIGPIPE: `python3 -m http.server 8080 > /dev/null 2>&1 &`.
@@ -98,6 +99,7 @@ pub struct AgentConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamEvent {
+    pub stream_id: String,
     pub event_type: String, // "status" | "thinking" | "token" | "tool_start" | "tool_end" | "fallback" | "error" | "stopped"
     pub content: String,
 }
@@ -184,6 +186,7 @@ impl AgentEngine {
         &self,
         app: &AppHandle,
         config: &AgentConfig,
+        stream_id: &str,
         mut history: Vec<ChatMessage>,
     ) -> Result<Vec<ChatMessage>, String> {
         let _guard = self.execution_lock.lock().await;
@@ -245,11 +248,12 @@ impl AgentEngine {
         let mut repeat_call_count = 0;
         let max_total_tool_calls = 20usize;
         let mut total_tool_calls = 0usize;
-        let mut pending_media: Vec<String> = Vec::new();
+        let mut produced_tool_result = false;
 
         for _ in 0..10 {
             if self.abort_flag.load(Ordering::SeqCst) {
                 let _ = app.emit("agent-stream", StreamEvent {
+                    stream_id: stream_id.to_string(),
                     event_type: "stopped".to_string(),
                     content: "用户已手动停止生成。".to_string(),
                 });
@@ -273,6 +277,7 @@ impl AgentEngine {
                 if idx > 0 {
                     append_log(&format!("[Agent] 主模型故障，回退至: {}", try_model));
                     let _ = app.emit("agent-stream", StreamEvent {
+                        stream_id: stream_id.to_string(),
                         event_type: "fallback".to_string(),
                         content: format!("⚠️ 主模型遇到故障，已自动平滑回退至组内模型: {}", try_model),
                     });
@@ -324,6 +329,7 @@ impl AgentEngine {
                 let request_body = Value::Object(request_map);
 
                 let _ = app.emit("agent-stream", StreamEvent {
+                    stream_id: stream_id.to_string(),
                     event_type: "status".to_string(),
                     content: "connecting".to_string(),
                 });
@@ -364,6 +370,7 @@ impl AgentEngine {
                 while !done {
                     if self.abort_flag.load(Ordering::SeqCst) {
                         let _ = app.emit("agent-stream", StreamEvent {
+                            stream_id: stream_id.to_string(),
                             event_type: "stopped".to_string(),
                             content: "已中止当前生成".to_string(),
                         });
@@ -429,12 +436,14 @@ impl AgentEngine {
                                             if !is_in_thinking_phase {
                                                 is_in_thinking_phase = true;
                                                 let _ = app.emit("agent-stream", StreamEvent {
+                                                    stream_id: stream_id.to_string(),
                                                     event_type: "status".to_string(),
                                                     content: "thinking".to_string(),
                                                 });
                                             }
                                             assistant_thinking.push_str(reasoning_chunk);
                                             let _ = app.emit("agent-stream", StreamEvent {
+                                                stream_id: stream_id.to_string(),
                                                 event_type: "thinking".to_string(),
                                                 content: reasoning_chunk.to_string(),
                                             });
@@ -444,12 +453,14 @@ impl AgentEngine {
                                             if is_in_thinking_phase {
                                                 is_in_thinking_phase = false;
                                                 let _ = app.emit("agent-stream", StreamEvent {
+                                                    stream_id: stream_id.to_string(),
                                                     event_type: "status".to_string(),
                                                     content: "answering".to_string(),
                                                 });
                                             }
                                             assistant_content.push_str(chunk_text);
                                             let _ = app.emit("agent-stream", StreamEvent {
+                                                stream_id: stream_id.to_string(),
                                                 event_type: "token".to_string(),
                                                 content: chunk_text.to_string(),
                                             });
@@ -508,9 +519,23 @@ impl AgentEngine {
                 let err_msg = format!("所有备选模型均调用失败: {}", last_error_msg);
                 append_log(&format!("[Agent] 模型调用失败: {}", err_msg));
                 let _ = app.emit("agent-stream", StreamEvent {
+                    stream_id: stream_id.to_string(),
                     event_type: "error".to_string(),
                     content: err_msg.clone(),
                 });
+                if produced_tool_result {
+                    history.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: format!("交互故障: {}", err_msg),
+                        thinking: None,
+                        thinking_duration: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: None,
+                        files: None,
+                    });
+                    return Ok(history);
+                }
                 return Err(err_msg);
             }
 
@@ -560,11 +585,7 @@ impl AgentEngine {
                 thinking_duration,
                 tool_calls: tool_calls_val.clone(),
                 tool_call_id: None,
-                images: if pending_media.is_empty() {
-                    None
-                } else {
-                    Some(std::mem::take(&mut pending_media))
-                },
+                images: None,
                 files: None,
             });
 
@@ -587,6 +608,7 @@ impl AgentEngine {
                     if total_tool_calls > max_total_tool_calls {
                         let limit_err = "已达工具调用安全上限 (20次)，已自动终止。".to_string();
                         let _ = app.emit("agent-stream", StreamEvent {
+                            stream_id: stream_id.to_string(),
                             event_type: "error".to_string(),
                             content: limit_err.clone(),
                         });
@@ -614,6 +636,7 @@ impl AgentEngine {
                     if repeat_call_count >= 3 {
                         let loop_err = "警告: 检测到同名参数工具死循环 (Tool Loop Detected)。已强制终止。".to_string();
                         let _ = app.emit("agent-stream", StreamEvent {
+                            stream_id: stream_id.to_string(),
                             event_type: "error".to_string(),
                             content: loop_err.clone(),
                         });
@@ -637,22 +660,20 @@ impl AgentEngine {
 
                     // 携带工具参数 JSON, 前端据此驱动 Minis Computer 画中画小电脑 (真实 URL/命令)
                     let _ = app.emit("agent-stream", StreamEvent {
+                        stream_id: stream_id.to_string(),
                         event_type: "tool_start".to_string(),
                         content: json!({ "id": call_id, "tool": fn_name, "args": fn_args }).to_string(),
                     });
                     append_log(&format!("[Tool] 调用 {} 参数: {}", fn_name, fn_args));
 
                     let result = self.dispatcher.dispatch(fn_name, fn_args.clone()).await;
-                    if fn_name == "browser_use" {
-                        if let Some(media_url) = Self::extract_media_url(&result) {
-                            if !pending_media.contains(&media_url) {
-                                pending_media.push(media_url.clone());
-                            }
-                            let _ = app.emit("agent-stream", StreamEvent {
-                                event_type: "tool_snapshot".to_string(),
-                                content: json!({ "id": call_id, "url": media_url }).to_string(),
-                            });
-                        }
+                    let media_url = Self::extract_media_url(&result);
+                    if let Some(media_url) = media_url.as_ref() {
+                        let _ = app.emit("agent-stream", StreamEvent {
+                            stream_id: stream_id.to_string(),
+                            event_type: "tool_snapshot".to_string(),
+                            content: json!({ "id": call_id, "url": media_url }).to_string(),
+                        });
                     }
 
                     // Send a concise human-readable result to the live UI while
@@ -688,10 +709,12 @@ impl AgentEngine {
                         display_result.to_string()
                     };
                     let _ = app.emit("agent-stream", StreamEvent {
+                        stream_id: stream_id.to_string(),
                         event_type: "tool_end".to_string(),
                         content: json!({ "id": call_id, "tool": fn_name, "output": snippet, "success": !failed }).to_string(),
                     });
 
+                    produced_tool_result = true;
                     history.push(ChatMessage {
                         role: "tool".to_string(),
                         content: result.to_string(),
@@ -699,23 +722,13 @@ impl AgentEngine {
                         thinking_duration: None,
                         tool_calls: None,
                         tool_call_id: Some(call_id),
-                        images: None,
+                        images: media_url.map(|url| vec![url]),
                         files: None,
                     });
                 }
             }
         }
 
-        if !pending_media.is_empty() {
-            if let Some(message) = history.iter_mut().rev().find(|message| message.role == "assistant") {
-                let images = message.images.get_or_insert_with(Vec::new);
-                for media in pending_media {
-                    if !images.contains(&media) {
-                        images.push(media);
-                    }
-                }
-            }
-        }
         Ok(history)
     }
 
@@ -792,6 +805,21 @@ impl AgentEngine {
                         "properties": {
                             "command": { "type": "string", "description": "在终端中预先运行或初始化的命令 (如 ssh root@x.x.x.x)" }
                         }
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "publish_image",
+                    "description": "将 /var/minis/attachments 根目录中已生成的真实图片发布到当前 Assistant 回复并在对话框内显示。生成图片后必须调用此工具，不能只打印路径。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "图片绝对路径，例如 /var/minis/attachments/result.png" },
+                            "alt": { "type": "string", "description": "图片说明" }
+                        },
+                        "required": ["path"]
                     }
                 }
             },

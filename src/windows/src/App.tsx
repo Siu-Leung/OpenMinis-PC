@@ -305,6 +305,12 @@ function aggregateMessagesIntoTurns(messages: ChatMessage[]): ChatTurn[] {
       }
       const info = getToolDisplayInfo(m.content);
       currentAssistantTurn.toolSteps.push(info);
+      if (m.images?.length) {
+        currentAssistantTurn.images = Array.from(new Set([
+          ...(currentAssistantTurn.images || []),
+          ...m.images,
+        ]));
+      }
     } else if (m.role === "assistant") {
       if (!currentAssistantTurn) {
         currentAssistantTurn = {
@@ -476,6 +482,25 @@ function groupSessionsByDate(sessions: SessionRecord[]) {
   }
 
   return groups.filter(g => g.items.length > 0);
+}
+
+function SessionActivityIndicator({ status }: { status: string }) {
+  const label = status === "thinking"
+    ? "正在思考"
+    : status === "answering"
+      ? "正在回复"
+      : status === "connecting"
+        ? "正在连接"
+        : status === "stopping"
+          ? "正在停止"
+          : "正在执行工具";
+  return (
+    <span className="session-activity" title={label} aria-label={label}>
+      <i />
+      <i />
+      <i />
+    </span>
+  );
 }
 
 export default function App() {
@@ -687,6 +712,18 @@ export default function App() {
     }
 
     setMessages(truncated);
+    if (typingFrameRef.current !== null) {
+      cancelAnimationFrame(typingFrameRef.current);
+      typingFrameRef.current = null;
+    }
+    const retryStreamId = crypto.randomUUID();
+    activeStreamIdRef.current = retryStreamId;
+    activeStreamSessionRef.current = currentSessionId;
+    typingGenerationRef.current += 1;
+    const retryGeneration = typingGenerationRef.current;
+    typingBufferRef.current = "";
+    typingLastFrameRef.current = 0;
+    finishTypingDrain();
     setLoading(true);
     setStreamingText("");
     setStreamingThinking("");
@@ -718,18 +755,39 @@ export default function App() {
         : undefined,
     };
 
+    let retryCompletedHistory = truncated;
     try {
       const updated = await invoke<ChatMessage[]>("run_agent_turn", {
         config,
+        streamId: retryStreamId,
         sessionId: currentSessionId,
         messages: truncated,
       });
+      await waitForTypingDrain(retryGeneration);
+      if (activeStreamIdRef.current !== retryStreamId) return;
+      if (currentSessionId !== activeStreamSessionRef.current) return;
+      retryCompletedHistory = updated;
       setMessages(updated);
       loadSessions();
     } catch (err) {
-      alert(`重试失败: ${err}`);
+      if (activeStreamIdRef.current === retryStreamId) {
+        alert(`重试失败: ${err}`);
+      }
     } finally {
-      setLoading(false);
+      if (activeStreamIdRef.current === retryStreamId) {
+        activeStreamIdRef.current = null;
+        activeStreamSessionRef.current = null;
+        setLoading(false);
+        setStreamingText("");
+        setStreamingThinking("");
+        setAgentStatus("idle");
+        const nextPrompt = promptQueueRef.current[0];
+        if (nextPrompt) {
+          promptQueueRef.current = promptQueueRef.current.slice(1);
+          setPromptQueue(promptQueueRef.current);
+          queueMicrotask(() => handleSend(nextPrompt, retryCompletedHistory, currentSessionId || undefined));
+        }
+      }
     }
   };
 
@@ -1008,9 +1066,14 @@ export default function App() {
   const [streamingThinking, setStreamingThinking] = useState<string>("");
   const [thinkingDuration, setThinkingDuration] = useState<number>(0);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
-  // 打字机缓冲 (对标原版 StreamingMarkdownText 节流策略): 事件快速入缓冲, 定时器匀速吐出
+  // 可见流式缓冲：保留后端原始 chunk，并通过 RAF 自适应批量刷新 UI。
   const typingBufferRef = useRef<string>("");
-  const typingTimerRef = useRef<any>(null);
+  const typingFrameRef = useRef<number | null>(null);
+  const typingLastFrameRef = useRef(0);
+  const typingDrainResolversRef = useRef<Array<() => void>>([]);
+  const typingGenerationRef = useRef(0);
+  const activeStreamIdRef = useRef<string | null>(null);
+  const activeStreamSessionRef = useRef<string | null>(null);
   const [fallbackToast, setFallbackToast] = useState<string | null>(null);
 
   // 附件与拖拽
@@ -1094,7 +1157,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.31");
+  const [appVersion, setAppVersion] = useState("1.13.32");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -1104,13 +1167,79 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const thinkingTimerRef = useRef<any>(null);
 
-  // 打字机缓冲清理 (停止/中断时调用; 定义在监听器 effect 之前避免 TDZ)
-  const clearTypingBuffer = () => {
-    if (typingTimerRef.current) {
-      clearInterval(typingTimerRef.current);
-      typingTimerRef.current = null;
+  const finishTypingDrain = () => {
+    const resolvers = typingDrainResolversRef.current.splice(0);
+    if (resolvers.length === 0) return;
+    requestAnimationFrame(() => resolvers.forEach(resolve => resolve()));
+  };
+
+  const pumpTypingBuffer = (timestamp: number, generation: number) => {
+    if (generation !== typingGenerationRef.current) return;
+    const elapsed = timestamp - typingLastFrameRef.current;
+    if (elapsed >= 24 && typingBufferRef.current) {
+      const pending = typingBufferRef.current.length;
+      const take = Math.min(pending, Math.max(1, Math.ceil(pending / 10), pending > 800 ? 96 : 0));
+      const chunk = typingBufferRef.current.slice(0, take);
+      typingBufferRef.current = typingBufferRef.current.slice(take);
+      typingLastFrameRef.current = timestamp;
+      setStreamingText(prev => prev + chunk);
     }
+    if (typingBufferRef.current) {
+      typingFrameRef.current = requestAnimationFrame(nextTimestamp =>
+        pumpTypingBuffer(nextTimestamp, generation)
+      );
+    } else {
+      typingFrameRef.current = null;
+      finishTypingDrain();
+    }
+  };
+
+  const enqueueStreamingText = (content: string, generation: number) => {
+    if (generation !== typingGenerationRef.current) return;
+    typingBufferRef.current += content;
+    if (typingFrameRef.current === null) {
+      typingFrameRef.current = requestAnimationFrame(nextTimestamp =>
+        pumpTypingBuffer(nextTimestamp, generation)
+      );
+    }
+  };
+
+  const waitForTypingDrain = (generation: number) => {
+    if (generation !== typingGenerationRef.current) return Promise.resolve();
+    if (!typingBufferRef.current && typingFrameRef.current === null) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      typingDrainResolversRef.current.push(finish);
+      window.setTimeout(() => {
+        if (generation !== typingGenerationRef.current) {
+          finish();
+          return;
+        }
+        if (!settled && typingBufferRef.current) {
+          const remaining = typingBufferRef.current;
+          typingBufferRef.current = "";
+          setStreamingText(prev => prev + remaining);
+        }
+        finish();
+      }, 3000);
+    });
+  };
+
+  const clearTypingBuffer = () => {
+    if (typingFrameRef.current !== null) {
+      cancelAnimationFrame(typingFrameRef.current);
+      typingFrameRef.current = null;
+    }
+    typingGenerationRef.current += 1;
+    activeStreamIdRef.current = null;
+    activeStreamSessionRef.current = null;
     typingBufferRef.current = "";
+    finishTypingDrain();
   };
 
   useEffect(() => {
@@ -1175,8 +1304,9 @@ export default function App() {
 
   // 监听 Agent 流式事件
   useEffect(() => {
-    const unlistenPromise = listen<{ event_type: string; content: string }>("agent-stream", event => {
-      const { event_type, content } = event.payload;
+    const unlistenPromise = listen<{ stream_id: string; event_type: string; content: string }>("agent-stream", event => {
+      const { stream_id, event_type, content } = event.payload;
+      if (!stream_id || stream_id !== activeStreamIdRef.current) return;
       if (event_type === "status") {
         setAgentStatus(content);
         if (content === "answering") {
@@ -1184,18 +1314,15 @@ export default function App() {
           // 回答阶段保留小电脑 (原版小电脑持续可见), 由 stopped/用户手动关闭
         }
         if (content === "stopped") {
-          clearTypingBuffer();
-          setLoading(false);
-          setAgentStatus("idle");
-          // 保持小电脑常驻展示最后结果，绝不清空
+          setAgentStatus("stopping");
+          // 由对应 invoke 的 finally 统一收尾，确保排队消息继续消费。
         }
       } else if (event_type === "thinking") {
         setAgentStatus("thinking");
         setStreamingThinking(prev => prev + content);
       } else if (event_type === "token") {
         setAgentStatus("answering");
-        // 原生流畅流式追加，消除人工延时打字机导致的流式中断或突兀弹出
-        setStreamingText(prev => prev + content);
+        enqueueStreamingText(content, typingGenerationRef.current);
       } else if (event_type === "tool_start") {
         // 新版事件: content = { tool, args }, 旧版兼容: content = "正在调用: xxx"
         let toolName = "";
@@ -1294,8 +1421,7 @@ export default function App() {
         setFallbackToast(content);
         setTimeout(() => setFallbackToast(null), 5000);
       } else if (event_type === "stopped") {
-        setLoading(false);
-        setAgentStatus("idle");
+        setAgentStatus("stopping");
       }
     });
 
@@ -1544,14 +1670,14 @@ export default function App() {
 
   // 停止当前 Agent 生成流
   const handleStopGeneration = async () => {
+    if (!loading || !activeStreamIdRef.current) return;
+    setAgentStatus("stopping");
     try {
       await invoke("abort_agent_turn");
     } catch (e) {
       console.error("停止生成失败:", e);
+      setAgentStatus("answering");
     }
-    clearTypingBuffer();
-    setLoading(false);
-    setAgentStatus("idle");
   };
 
   // 压缩上下文 (Compact Messages)
@@ -1597,9 +1723,20 @@ export default function App() {
 
     // 解决 Bug 5 (会话重复条目)：如果当前是新会话，立即生成并绑定一个稳定的 Session ID！
     let sid = sessionIdOverride || currentSessionId;
+    let createdOptimisticSession = false;
     if (!sid) {
       sid = "s_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6);
+      createdOptimisticSession = true;
       setCurrentSessionId(sid);
+      const now = Date.now();
+      const optimisticSession: SessionRecord = {
+        id: sid,
+        title: promptText.slice(0, 40) || "新会话",
+        created_at: now,
+        updated_at: now,
+        preview: promptText.slice(0, 80),
+      };
+      setSessions(prev => [optimisticSession, ...prev.filter(session => session.id !== sid)]);
     }
 
     const userImages = promptAttachments.filter(a => a.isMedia).map(a => a.dataUrl);
@@ -1616,6 +1753,18 @@ export default function App() {
     setMessages(newHistory);
     setInput("");
     setAttachments([]);
+    if (typingFrameRef.current !== null) {
+      cancelAnimationFrame(typingFrameRef.current);
+      typingFrameRef.current = null;
+    }
+    const streamId = crypto.randomUUID();
+    activeStreamIdRef.current = streamId;
+    activeStreamSessionRef.current = sid;
+    typingGenerationRef.current += 1;
+    const streamGeneration = typingGenerationRef.current;
+    typingBufferRef.current = "";
+    typingLastFrameRef.current = 0;
+    finishTypingDrain();
     setLoading(true);
     setStreamingText("");
     setStreamingThinking("");
@@ -1673,19 +1822,31 @@ export default function App() {
     try {
       const updatedHistory = await invoke<ChatMessage[]>("run_agent_turn", {
         config,
+        streamId,
         sessionId: sid,
         messages: newHistory,
       });
       completedHistory = updatedHistory;
+      await waitForTypingDrain(streamGeneration);
+      if (activeStreamIdRef.current !== streamId) return;
+      if (currentSessionId !== sid) return;
       setMessages(updatedHistory);
       loadSessions();
       loadUsage();
     } catch (err: any) {
+      if (activeStreamIdRef.current !== streamId) return;
+      if (createdOptimisticSession) {
+        setSessions(prev => prev.filter(session => session.id !== sid));
+        if (currentSessionId === sid) setCurrentSessionId(null);
+      }
       setMessages(prev => [
         ...prev,
         { role: "assistant", content: `❌ 交互故障: ${err}` }
       ]);
     } finally {
+      if (activeStreamIdRef.current !== streamId) return;
+      activeStreamIdRef.current = null;
+      activeStreamSessionRef.current = null;
       setLoading(false);
       setStreamingText("");
       setStreamingThinking("");
@@ -1779,6 +1940,7 @@ export default function App() {
                       {pinnedSessions.map((s, idx) => {
                         const colorConfig = AVATAR_COLORS[idx % AVATAR_COLORS.length];
                         const isSelected = currentSessionId === s.id;
+                        const isRunning = loading && activeStreamSessionRef.current === s.id;
 
                         return (
                           <div
@@ -1823,10 +1985,11 @@ export default function App() {
                                 />
                               ) : (
                                 <>
-                                  <div className="flex items-center justify-between mb-0.5">
+                                  <div className="flex items-center justify-between gap-2 mb-0.5">
                                     <span className="font-semibold text-xs text-[#1C1C1E] dark:text-[#FFFFFF] truncate">
                                       {s.title}
                                     </span>
+                                    {isRunning && <SessionActivityIndicator status={activeToolName ? "tool" : agentStatus} />}
                                   </div>
                                   <div className="text-[11px] text-[#8E8E93] truncate">
                                     {s.preview || "暂无消息摘要"}
@@ -1862,6 +2025,7 @@ export default function App() {
                       {group.items.map((s, idx) => {
                         const colorConfig = AVATAR_COLORS[idx % AVATAR_COLORS.length];
                         const isSelected = currentSessionId === s.id;
+                        const isRunning = loading && activeStreamSessionRef.current === s.id;
 
                         return (
                           <div
@@ -1906,10 +2070,11 @@ export default function App() {
                                 />
                               ) : (
                                 <>
-                                  <div className="flex items-center justify-between mb-0.5">
+                                  <div className="flex items-center justify-between gap-2 mb-0.5">
                                     <span className="font-semibold text-xs text-[#1C1C1E] dark:text-[#FFFFFF] truncate">
                                       {s.title}
                                     </span>
+                                    {isRunning && <SessionActivityIndicator status={activeToolName ? "tool" : agentStatus} />}
                                   </div>
                                   <div className="text-[11px] text-[#8E8E93] truncate">
                                     {s.preview || "暂无消息摘要"}
@@ -2447,30 +2612,12 @@ export default function App() {
                 )}
 
                 {streamingText && (
-                  <div className="prose dark:prose-invert max-w-none text-[15px] leading-relaxed text-[#1C1C1E] dark:text-[#F4F4F5]">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkMath]}
-                      rehypePlugins={[rehypeKatex]}
-                      components={{
-                        code({ inline, className, children, ...props }: any) {
-                          const match = /language-(\w+)/.exec(className || "");
-                          const codeText = String(children).replace(/\n$/, "");
-                          if (!inline && match) {
-                            return <CodeBlock language={match[1]} code={codeText} />;
-                          }
-                          return (
-                            <code className="bg-[#F2F2F7] dark:bg-[#34343A] px-1.5 py-0.5 rounded text-[13px] font-mono text-[#FF9500] dark:text-[#FF9F0A]" {...props}>
-                              {children}
-                            </code>
-                          );
-                        },
-                        img({ src, alt, ...props }: any) {
-                          return <MarkdownImage src={src} alt={alt} {...props} />;
-                        }
-                      }}
-                    >
-                      {streamingText}
-                    </ReactMarkdown>
+                  <div className="max-w-2xl text-[15px] leading-relaxed text-[#1C1C1E] dark:text-[#F4F4F5] whitespace-pre-wrap break-words select-text">
+                    {streamingText}
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-[2px] h-[1em] ml-0.5 align-[-0.12em] bg-current opacity-70 animate-pulse"
+                    />
                   </div>
                 )}
 

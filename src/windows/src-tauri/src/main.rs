@@ -197,10 +197,14 @@ async fn run_agent_turn(
     app: AppHandle,
     state: State<'_, AppState>,
     config: AgentConfig,
+    stream_id: String,
     session_id: Option<String>,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    let result = state.agent.run_turn_stream(&app, &config, messages).await;
+    let result = state
+        .agent
+        .run_turn_stream(&app, &config, &stream_id, messages)
+        .await;
     if let Ok(ref msgs) = result {
         if msgs.len() > 2 {
             let _ = state.sessions.save_session(session_id.as_deref(), msgs);

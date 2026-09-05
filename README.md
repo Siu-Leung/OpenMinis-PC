@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6.svg?logo=windows&logoColor=white)](#-下载与快速开始)
-[![Release](https://img.shields.io/badge/Release-v1.13.0.31-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.31)
+[![Release](https://img.shields.io/badge/Release-v1.13.0.32-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.32)
 [![Build Status](https://img.shields.io/badge/CI-GitHub%20Actions%20Passed-success.svg?logo=githubactions&logoColor=white)](https://github.com/Siu-Leung/OpenMinis-PC/actions)
 
 > **⚠️ 特别声明 / Disclaimer**  
@@ -58,7 +58,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 * 后台进程均使用无控制台窗口方式启动，减少黑框闪现。
 
 ### 2. 严苛的零信任沙箱安全隔离
-* 沙箱 `/etc/wsl.conf` 强制禁用自动挂载与 Interop，**沙箱内彻底切断 `/mnt/c`、`/mnt/d` 等 Windows 宿主盘符**，杜绝误删或破坏宿主系统文件；
+* 沙箱 `/etc/wsl.conf` 默认禁用自动挂载与 Interop；`/mnt/c` 等 Windows 宿主盘符默认不挂载，阻断 Agent 误删或破坏宿主系统文件；
 * 文件写入使用 stdin 流式管道，避免命令行长度限制和 WSL UNC 休眠阻塞；
 * 引入并发调度互斥锁与单轮 20 次工具死循环熔断保护。
 
@@ -75,13 +75,13 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 所有安装包均通过 GitHub Actions 自动化流水线安全构建：
 
-👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.31)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.31)**
+👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.32)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.32)**
 
 | 安装包文件 | 大小 | 说明 | 快速直链 |
 | :--- | :---: | :--- | :--- |
-| **`OpenMinis_1.13.0.31_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.31/OpenMinis_1.13.0.31_x64-setup.exe) |
-| **`OpenMinis_1.13.0.31_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.31/OpenMinis_1.13.0.31_x64_en-US.msi) |
-| **`openminis-windows-v1.13.0.31.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.31/openminis-windows-v1.13.0.31.exe) |
+| **`OpenMinis_1.13.0.32_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/OpenMinis_1.13.0.32_x64-setup.exe) |
+| **`OpenMinis_1.13.0.32_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/OpenMinis_1.13.0.32_x64_en-US.msi) |
+| **`openminis-windows-v1.13.0.32.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/openminis-windows-v1.13.0.32.exe) |
 
 ### 2. 沙箱初始化 (仅首次使用)
 
@@ -108,7 +108,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 ## 开发与版本
 
-- 当前版本：`v1.13.0.31`（OpenMinis Windows 体验版）
+- 当前版本：`v1.13.0.32`（OpenMinis Windows 体验版）
 - [开发规则](DEVELOPMENT_RULES.md)
 - [版本开发日志](docs/devlogs/README.md)
 - [可靠进化报告](docs/OPENMINIS_PC_EVOLUTION_REPORT.md)

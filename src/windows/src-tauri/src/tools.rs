@@ -9,6 +9,7 @@ use crate::providers::{ProviderManager, ProviderRecord};
 use crate::sandbox::SandboxManager;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub struct ToolDispatcher {
     pub sandbox: Arc<SandboxManager>,
@@ -104,6 +105,54 @@ impl ToolDispatcher {
                     }
                     Err(e) => json!({ "error": e }),
                 }
+            }
+
+            "publish_image" => {
+                const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+                let path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
+                let name = match publishable_image_name(path) {
+                    Ok(name) => name,
+                    Err(error) => return json!({ "success": false, "error": error }),
+                };
+                let bytes = match self.sandbox.read_sandbox_bytes(path, MAX_IMAGE_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => return json!({ "success": false, "error": error }),
+                };
+                let detected = match detect_image_extension(&bytes) {
+                    Some(extension) if image_extension_matches(name, extension) => extension,
+                    Some(_) => {
+                        return json!({
+                            "success": false,
+                            "error": "图片扩展名与真实文件格式不匹配"
+                        })
+                    }
+                    None => {
+                        return json!({
+                            "success": false,
+                            "error": "文件内容不是受支持的图片格式"
+                        })
+                    }
+                };
+
+                let published_name = published_image_name(detected);
+                let host_path = SandboxManager::get_minis_home()
+                    .join("attachments")
+                    .join(&published_name);
+                if let Some(parent) = host_path.parent() {
+                    if let Err(error) = std::fs::create_dir_all(parent) {
+                        return json!({ "success": false, "error": format!("创建附件缓存失败: {}", error) });
+                    }
+                }
+                if let Err(error) = std::fs::write(&host_path, &bytes) {
+                    return json!({ "success": false, "error": format!("缓存附件失败: {}", error) });
+                }
+                json!({
+                    "success": true,
+                    "data": format!("minis://attachments/{}", published_name),
+                    "media_type": format!("image/{}", if detected == "jpg" { "jpeg" } else { detected }),
+                    "size_bytes": bytes.len(),
+                    "message": "图片已发布到当前回复"
+                })
             }
 
             "browser_use" => {
@@ -281,5 +330,104 @@ impl ToolDispatcher {
                 "error": format!("未实现的工具: {}", unknown)
             }),
         }
+    }
+}
+
+fn published_image_name(detected: &str) -> String {
+    format!("{}.{}", Uuid::new_v4(), detected)
+}
+
+fn publishable_image_name(path: &str) -> Result<&str, String> {
+    const PREFIX: &str = "/var/minis/attachments/";
+    let name = path
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| "只能发布 /var/minis/attachments/ 下的图片".to_string())?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err("附件路径必须指向 attachments 根目录中的单个文件".to_string());
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .ok_or_else(|| "图片文件缺少扩展名".to_string())?;
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return Err("仅支持发布 PNG、JPEG、GIF 或 WebP 图片".to_string());
+    }
+    Ok(name)
+}
+
+fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn image_extension_matches(name: &str, detected: &str) -> bool {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    extension == detected || (detected == "jpg" && extension == "jpeg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishable_image_path_accepts_attachment_file() {
+        assert_eq!(
+            publishable_image_name("/var/minis/attachments/cat_sunset.png").unwrap(),
+            "cat_sunset.png"
+        );
+    }
+
+    #[test]
+    fn publishable_image_path_rejects_escape_and_non_images() {
+        for path in [
+            "/var/minis/attachments/../memory/GLOBAL.md",
+            "/var/minis/attachments/nested/cat.png",
+            "C:\\Users\\Public\\cat.png",
+            "/var/minis/workspace/cat.png",
+            "/var/minis/attachments/report.txt",
+        ] {
+            assert!(publishable_image_name(path).is_err(), "accepted {path}");
+        }
+    }
+
+    #[test]
+    fn published_image_name_is_unique_and_keeps_verified_extension() {
+        let first = published_image_name("png");
+        let second = published_image_name("png");
+        assert_ne!(first, second);
+        assert!(first.ends_with(".png"));
+        assert_eq!(first.len(), 40);
+    }
+
+    #[test]
+    fn image_signature_must_match_supported_format() {
+        assert_eq!(
+            detect_image_extension(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            Some("png")
+        );
+        assert_eq!(detect_image_extension(b"\xff\xd8\xffrest"), Some("jpg"));
+        assert_eq!(detect_image_extension(b"GIF89arest"), Some("gif"));
+        assert_eq!(detect_image_extension(b"RIFFxxxxWEBPrest"), Some("webp"));
+        assert_eq!(detect_image_extension(b"not-an-image"), None);
+        assert!(image_extension_matches("photo.jpeg", "jpg"));
+        assert!(!image_extension_matches("photo.png", "jpg"));
     }
 }
