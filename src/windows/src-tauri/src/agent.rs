@@ -846,14 +846,15 @@ impl AgentEngine {
 
                     produced_tool_result = true;
                     // 结构化工具块：恢复历史时按顺序展示“思考 / 工具 / 正文”。
-                    turn_blocks.push(json!({
+                    let tool_block = json!({
                         "kind": "tool_use",
-                        "id": call_id,
+                        "id": call_id.clone(),
                         "tool": fn_name,
-                        "args": fn_args,
+                        "args": fn_args.clone(),
                         "status": if failed { "failed" } else { "success" },
-                        "output": snippet,
-                    }));
+                        "output": snippet.clone(),
+                    });
+                    turn_blocks.push(tool_block.clone());
                     history.push(ChatMessage {
                         role: "tool".to_string(),
                         content: result.to_string(),
@@ -863,14 +864,7 @@ impl AgentEngine {
                         tool_call_id: Some(call_id),
                         images: media_url.map(|url| vec![url]),
                         files: None,
-                    blocks: Some(vec![json!({
-                        "kind": "tool_use",
-                        "id": call_id,
-                        "tool": fn_name,
-                        "args": fn_args,
-                        "status": if failed { "failed" } else { "success" },
-                        "output": snippet,
-                    })]),
+                        blocks: Some(vec![tool_block]),
                     });
                 }
             }
