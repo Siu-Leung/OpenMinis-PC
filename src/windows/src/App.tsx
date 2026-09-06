@@ -1325,7 +1325,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.39");
+  const [appVersion, setAppVersion] = useState("1.13.40");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -3130,6 +3130,25 @@ export default function App() {
                     <div key={queued.id} className="flex items-center gap-2 text-[11px] text-[#8E8E93]">
                       <span className="shrink-0 font-semibold text-[#0A84FF]">排队 {index + 1}</span>
                       <span className="flex-1 truncate">{queued.text || `${queued.attachments.length} 个附件`}</span>
+                      {/* 插队优先执行按钮 (对标官方 QueueInterrupt) */}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          // 1. 移除队列中的该项
+                          promptQueueRef.current = promptQueueRef.current.filter(item => item.id !== queued.id);
+                          setPromptQueue(promptQueueRef.current);
+                          // 2. 强行中断当前正在执行的轮次
+                          if (loading && activeStreamIdRef.current) {
+                            await invoke("abort_agent_turn", { streamId: activeStreamIdRef.current });
+                          }
+                          // 3. 立即作为全新独立轮次插队优先执行！
+                          handleSend(queued);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-[#0A84FF]/10 text-[#0A84FF] hover:bg-[#0A84FF]/20 text-[10px] font-semibold transition"
+                        title="立即打断当前任务，优先执行此消息 (插队)"
+                      >
+                        插队优先
+                      </button>
                       <button
                         type="button"
                         onClick={() => {

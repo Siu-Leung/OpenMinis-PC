@@ -443,8 +443,10 @@ nameserver 119.29.29.29
 nameserver 8.8.8.8
 " > /etc/resolv.conf
 sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories 2>/dev/null || true
+echo 'minis ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/minis 2>/dev/null || true
+chmod 0440 /etc/sudoers.d/minis 2>/dev/null || true
 apk update
-apk add --no-cache curl ca-certificates busybox python3 py3-pip bash jq openssh-client sshpass
+apk add --no-cache curl ca-certificates busybox python3 py3-pip bash jq openssh-client sshpass sudo
 pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
 "#;
         let _ = self.execute_raw_shell(setup_cmd, 180).await;
@@ -960,6 +962,8 @@ finally:
 mkdir -p /var/minis/workspace /var/minis/attachments /var/minis/shared /var/minis/offloads /var/minis/memory
 if ! id minis >/dev/null 2>&1; then adduser -D -h /var/minis -s /bin/sh minis 2>/dev/null || true; fi
 chown -R minis:minis /var/minis/workspace /var/minis/attachments /var/minis/offloads /var/minis/memory 2>/dev/null || true
+echo 'minis ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/minis 2>/dev/null || true
+chmod 0440 /etc/sudoers.d/minis 2>/dev/null || true
 rmdir /mnt/c /mnt/d /mnt/f 2>/dev/null || true
 printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > /etc/resolv.conf
 sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories 2>/dev/null || true
