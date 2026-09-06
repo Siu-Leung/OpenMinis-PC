@@ -307,7 +307,7 @@ mod attachment_import_tests {
 async fn browser_runtime_snapshot(
     state: State<'_, AppState>,
 ) -> Result<browser::BrowserRuntimeSnapshot, String> {
-    Ok(state.browser.runtime_snapshot().await)
+    Ok(state.dispatcher.browser.runtime_snapshot().await)
 }
 
 #[tauri::command]
@@ -315,7 +315,7 @@ async fn browser_takeover(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<browser::BrowserRuntimeSnapshot, String> {
-    state.browser.open_takeover_window(url).await
+    state.dispatcher.browser.open_takeover_window(url).await
 }
 
 #[tauri::command]

@@ -515,7 +515,7 @@ impl AgentEngine {
                                             // 追加到当前 thinking 块，保留多段思考与顺序。
                                             if let Some(last) = turn_blocks.last_mut() {
                                                 if last.get("kind").and_then(Value::as_str) == Some("thinking") {
-                                                    if let Some(content) = last.get_mut("content").and_then(Value::as_str_mut) {
+                                                    if let Some(Value::String(content)) = last.get_mut("content") {
                                                         content.push_str(reasoning_chunk);
                                                     }
                                                 }
