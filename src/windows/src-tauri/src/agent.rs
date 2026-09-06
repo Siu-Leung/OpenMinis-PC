@@ -543,6 +543,48 @@ impl AgentEngine {
                                         }
 
                                         if let Some(chunk_text) = delta.get("content").and_then(|v| v.as_str()) {
+                                            // 检查是否混合了 <think> 标签 (例如部分模型通过 content 流式下发思考链)
+                                            if chunk_text.contains("<think>") || is_in_thinking_phase {
+                                                if chunk_text.contains("<think>") && !is_in_thinking_phase {
+                                                    is_in_thinking_phase = true;
+                                                    let _ = app.emit("agent-stream", StreamEvent {
+                                                        stream_id: stream_id.to_string(),
+                                                        session_id: config.session_id.clone(),
+                                                        event_type: "status".to_string(),
+                                                        content: "thinking".to_string(),
+                                                    });
+                                                }
+                                                if chunk_text.contains("</think>") {
+                                                    is_in_thinking_phase = false;
+                                                    let clean_chunk = chunk_text.replace("<think>", "").replace("</think>", "");
+                                                    if !clean_chunk.is_empty() {
+                                                        assistant_thinking.push_str(&clean_chunk);
+                                                        let _ = app.emit("agent-stream", StreamEvent {
+                                                            stream_id: stream_id.to_string(),
+                                                            session_id: config.session_id.clone(),
+                                                            event_type: "thinking".to_string(),
+                                                            content: clean_chunk,
+                                                        });
+                                                    }
+                                                    let _ = app.emit("agent-stream", StreamEvent {
+                                                        stream_id: stream_id.to_string(),
+                                                        session_id: config.session_id.clone(),
+                                                        event_type: "status".to_string(),
+                                                        content: "answering".to_string(),
+                                                    });
+                                                    continue;
+                                                }
+                                                let clean_chunk = chunk_text.replace("<think>", "");
+                                                assistant_thinking.push_str(&clean_chunk);
+                                                let _ = app.emit("agent-stream", StreamEvent {
+                                                    stream_id: stream_id.to_string(),
+                                                    session_id: config.session_id.clone(),
+                                                    event_type: "thinking".to_string(),
+                                                    content: clean_chunk,
+                                                });
+                                                continue;
+                                            }
+
                                             if is_in_thinking_phase {
                                                 is_in_thinking_phase = false;
                                                 let _ = app.emit("agent-stream", StreamEvent {

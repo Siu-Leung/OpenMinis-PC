@@ -141,7 +141,7 @@ impl BrowserEngine {
         let (tab_id, ws_url) = self.open_tab(port, &url).await?;
         {
             let mut st = self.state.lock().await;
-            st.active_tab_id = Some(tab_id);
+            st.active_tab_id = Some(tab_id.clone());
         }
         let _ = self
             .cdp_command(&ws_url, "Page.navigate", serde_json::json!({ "url": url }))
@@ -291,7 +291,15 @@ impl BrowserEngine {
     }
 
     /// 向指定 tab 的 WebSocket 发一条 CDP 命令并返回 JSON 结果。
-    async fn cdp_command(
+        /// 通过 CDP HTTP 端点关闭指定 tab，防止积累僵尸 tab 导致 Edge 瘫痪
+    async fn close_tab(&self, port: u16, tab_id: &str) {
+        if tab_id.is_empty() { return; }
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://127.0.0.1:{}/json/close/{}", port, tab_id);
+        let _ = client.get(&endpoint).timeout(Duration::from_secs(3)).send().await;
+    }
+
+async fn cdp_command(
         &self,
         ws_url: &str,
         method: &str,
@@ -351,7 +359,7 @@ impl BrowserEngine {
         // 记录活跃 tab 供后续复用
         {
             let mut st = self.state.lock().await;
-            st.active_tab_id = Some(tab_id);
+            st.active_tab_id = Some(tab_id.clone());
         }
 
         // 等待页面加载完成 (轮询 document.readyState)
@@ -385,7 +393,7 @@ impl BrowserEngine {
   return t.slice(0, 10000);
 })()
 "#;
-        match self.cdp_command(
+        let res = match self.cdp_command(
             &ws_url,
             "Runtime.evaluate",
             serde_json::json!({"expression": extract_script, "returnByValue": true}),
@@ -395,7 +403,10 @@ impl BrowserEngine {
                 BrowserActionResult { success: true, data: Some(text), error: None }
             }
             Err(e) => BrowserActionResult { success: false, data: None, error: Some(e) },
-        }
+        };
+        // 抓取完立即关闭该 tab，绝不堆积僵尸标签页
+        self.close_tab(port, &tab_id).await;
+        res
     }
 
     /// 常驻 CDP 路径：截图。
@@ -406,7 +417,7 @@ impl BrowserEngine {
         };
         {
             let mut st = self.state.lock().await;
-            st.active_tab_id = Some(tab_id);
+            st.active_tab_id = Some(tab_id.clone());
         }
 
         // 等待加载

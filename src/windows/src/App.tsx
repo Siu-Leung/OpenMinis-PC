@@ -766,10 +766,9 @@ export default function App() {
     const target = (url || "").trim();
     if (!target) return;
     try {
-      await invoke("browser_takeover", { url: target });
+      await invoke("open_external_url", { url: target });
     } catch (err) {
-      console.error("接管浏览器失败:", err);
-      alert(`接管浏览器失败: ${err}`);
+      console.error("打开系统浏览器失败:", err);
     }
   };
 
@@ -1325,7 +1324,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.40");
+  const [appVersion, setAppVersion] = useState("1.13.41");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -2592,17 +2591,6 @@ export default function App() {
                 <button
                   onClick={() => {
                     setShowTopMenu(false);
-                    setShowBrowserWindow(true);
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[#F2F2F7] dark:hover:bg-[#2C2C2E] transition text-left text-black dark:text-white"
-                >
-                  <Globe className="w-4 h-4 text-[#32ADE6]" />
-                  <span>内置浏览器</span>
-                </button>
-
-                <button
-                  onClick={() => {
-                    setShowTopMenu(false);
                     invoke("open_sandbox_dir");
                   }}
                   className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[#F2F2F7] dark:hover:bg-[#2C2C2E] transition text-left text-black dark:text-white"
@@ -3096,7 +3084,6 @@ export default function App() {
                 { cmd: "/compact", label: "压缩上下文 (Compact)", desc: "精简历史轮次，生成上下文摘要卡片", icon: Layers },
                 { cmd: "/reset", label: "清空会话 (Reset)", desc: "清空当前消息，开始新对话", icon: Trash2 },
                 { cmd: "/terminal", label: "独立终端 (Terminal)", desc: "唤起 Alpine Linux 沙箱交互命令行", icon: Terminal },
-                { cmd: "/browser", label: "内置浏览器 (Browser)", desc: "打开内嵌交互式网页浏览器", icon: Globe },
               ].map(sc => (
                 <button
                   key={sc.cmd}
@@ -3105,7 +3092,6 @@ export default function App() {
                     if (sc.cmd === "/compact") handleCompactMessages();
                     else if (sc.cmd === "/reset") { setMessages([]); setInput(""); }
                     else if (sc.cmd === "/terminal") invoke("launch_interactive_terminal", { cmd: null });
-                    else if (sc.cmd === "/browser") setShowBrowserWindow(true);
                     setInput("");
                   }}
                   className="w-full text-left px-2.5 py-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-2.5 transition text-black dark:text-white"
@@ -4205,143 +4191,6 @@ export default function App() {
                   </div>
                 )}
               </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =========================================================================
-          7. 独立内置浏览器窗口 (完全不依赖 WSL，开箱即用)
-      ========================================================================= */}
-      {showBrowserWindow && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-md flex items-center justify-center z-50 p-4">
-          <div className="bg-[#1C1C1E] border border-[#2C2C2E] w-full max-w-4xl h-[85vh] rounded-[24px] shadow-2xl flex flex-col overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#2C2C2E] flex items-center justify-between bg-[#141416] gap-3">
-              <div className="flex items-center gap-2">
-                <Compass className="w-5 h-5 text-[#0A84FF]" />
-                <span className="text-xs font-semibold text-white">内置浏览器预览</span>
-              </div>
-
-              <div className="flex-1 flex items-center gap-2 max-w-md bg-[#1C1C1E] border border-[#2C2C2E] rounded-xl px-3 py-1">
-                <input
-                  type="text"
-                  value={browserUrl}
-                  onChange={e => setBrowserUrl(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === "Enter") {
-                      let u = browserUrl.trim();
-                      if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
-                      setCurrentNavUrl(u);
-                    }
-                  }}
-                  className="flex-1 bg-transparent text-xs text-white focus:outline-none"
-                />
-                <button
-                  onClick={() => {
-                    let u = browserUrl.trim();
-                    if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
-                    setCurrentNavUrl(u);
-                  }}
-                  className="text-[#0A84FF] hover:text-white"
-                >
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => invoke("open_external_url", { url: currentNavUrl })}
-                  className="px-3 py-1 bg-[#0A84FF] hover:bg-[#0071E3] text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition"
-                  title="在系统默认浏览器中打开 (支持所有带安全防内嵌的网站)"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>在系统浏览器打开</span>
-                </button>
-                <button onClick={() => setShowBrowserWindow(false)} className="text-[#8E8E93] hover:text-white p-1">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 bg-white relative flex flex-col">
-              <div className="flex-1 bg-white relative flex flex-col items-center justify-center gap-3">
-                <div className="text-sm text-[#3C3C43] opacity-70 text-center px-6">
-                  Agent 正在通过宿主浏览器（Edge / CDP）操作此页面。
-                  <br />
-                  点击下方按钮接管真实浏览器标签页，与 Agent 共享登录态与页面状态。
-                </div>
-                <button
-                  onClick={async () => {
-                    try {
-                      const snap = await invoke<any>("browser_takeover", { url: currentNavUrl });
-                      if (snap?.url) setCurrentNavUrl(snap.url);
-                    } catch (e: any) {
-                      setFallbackToast(`接管浏览器失败：${e?.message || e}`);
-                    }
-                  }}
-                  className="px-4 py-2 rounded-xl bg-[#0A84FF] text-white text-xs font-semibold hover:bg-[#0071E3] transition"
-                >
-                  接管真实浏览器标签页
-                </button>
-                <button
-                  onClick={() => invoke("open_external_url", { url: currentNavUrl })}
-                  className="underline text-xs text-[#856404]"
-                >
-                  或立即在系统浏览器打开
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =========================================================================
-          8. 专门的浏览器设置面板 (不再跳到全局设置)
-      ========================================================================= */}
-      {settingsView === "browser_settings" && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-md flex items-center justify-center z-50 p-4">
-          <div className="bg-[#1C1C1E] border border-[#2C2C2E] w-full max-w-md rounded-2xl p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-[#2C2C2E]">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Globe className="w-4 h-4 text-[#0A84FF]" />
-                <span>浏览器自动化设置</span>
-              </div>
-              <button onClick={() => setSettingsView("none")} className="text-[#8E8E93] hover:text-white text-xs">✕</button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-[#8E8E93] mb-1">User-Agent 模拟身份</label>
-                <textarea
-                  rows={3}
-                  value={browserSettings.userAgent}
-                  onChange={e => setBrowserSettings({ ...browserSettings, userAgent: e.target.value })}
-                  className="w-full bg-[#141416] border border-[#2C2C2E] rounded-xl p-2.5 text-white font-mono text-[11px] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[#8E8E93] mb-1">网页抓取超时时间 (秒)</label>
-                <input
-                  type="number"
-                  value={browserSettings.timeoutSecs}
-                  onChange={e => setBrowserSettings({ ...browserSettings, timeoutSecs: parseInt(e.target.value) || 20 })}
-                  className="w-full bg-[#141416] border border-[#2C2C2E] rounded-xl px-3 py-2 text-white font-mono focus:outline-none"
-                />
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#141416] border border-[#2C2C2E] text-[11px] text-[#8E8E93] leading-relaxed">
-                💡 浏览器自动化直接调度 Windows 宿主 Edge Headless，支持渲染 SPA 页面与生成高清网页截图，无需依赖 Linux 沙箱。
-              </div>
-            </div>
-
-            <div className="flex justify-end pt-2 border-t border-[#2C2C2E]">
-              <button
-                onClick={() => setSettingsView("none")}
-                className="bg-[#0A84FF] hover:bg-[#0071E3] text-white px-5 py-1.5 rounded-full text-xs font-semibold transition"
-              >
-                保存并关闭
-              </button>
             </div>
           </div>
         </div>
