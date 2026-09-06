@@ -142,7 +142,7 @@ impl BrowserEngine {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
 
-        let child = cmd.spawn().map_err(|e| format!("无法启动常驻 Edge: {}", e))?;
+        let mut child = cmd.spawn().map_err(|e| format!("无法启动常驻 Edge: {}", e))?;
 
         // 等待 CDP 就绪 (最多 10 秒)
         let version_url = format!("http://127.0.0.1:{}/json/version", port);
@@ -378,8 +378,8 @@ impl BrowserEngine {
 
     /// 执行浏览器动作。
     pub async fn handle_action(&self, params: BrowserActionParams) -> BrowserActionResult {
-        let target_url = match params.url {
-            Some(u) => u,
+        let target_url = match &params.url {
+            Some(u) => u.clone(),
             None => {
                 return BrowserActionResult {
                     success: false,
