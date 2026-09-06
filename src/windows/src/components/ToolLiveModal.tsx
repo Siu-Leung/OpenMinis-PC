@@ -11,28 +11,43 @@ import {
   CheckCircle2,
   AlertCircle,
   Clock,
-  Sparkles
+  Sparkles,
+  ChevronLeft,
+  ChevronRight
 } from "lucide-react";
 import { ToolStepStatus } from "./FloatingToolBar";
 
 interface ToolLiveModalProps {
   step?: ToolStepStatus | null;
   toolInfo?: any;
+  steps?: ToolStepStatus[];
+  activeIndex?: number;
+  onStepChange?: (index: number) => void;
   onClose: () => void;
   onTakeover?: (url: string) => void;
 }
 
-export function ToolLiveModal({ step, toolInfo, onClose, onTakeover }: ToolLiveModalProps) {
+export function ToolLiveModal({ step, toolInfo, steps, activeIndex, onStepChange, onClose, onTakeover }: ToolLiveModalProps) {
   const [copied, setCopied] = useState(false);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  // 内部导航索引：优先使用受控 activeIndex，否则本地管理
+  const [localIndex, setLocalIndex] = useState(0);
+  const hasList = !!steps && steps.length > 0;
+  const resolvedIndex = hasList
+    ? (activeIndex !== undefined && activeIndex >= 0 && activeIndex < steps!.length ? activeIndex : localIndex)
+    : 0;
+  const activeStep = hasList ? steps![resolvedIndex] : step;
+  const setIndex = (i: number) => {
+    if (onStepChange) onStepChange(i); else setLocalIndex(i);
+  };
 
   // 兼顾通过 step 传参或旧版 toolInfo 传参
-  const toolName = step?.toolName || toolInfo?.name || "tool_use";
-  const toolTitle = step?.title || toolInfo?.label || toolName;
-  const toolType = step?.toolType || (toolName.includes("browser") ? "browser" : toolName.includes("shell") ? "shell" : "other");
-  const commandOrUrl = step?.commandOrUrl || "";
-  const outputContent = step?.outputSnippet || toolInfo?.detail || toolInfo?.content || "";
-  const previewImg = step?.previewImageUrl;
+  const toolName = activeStep?.toolName || toolInfo?.name || "tool_use";
+  const toolTitle = activeStep?.title || toolInfo?.label || toolName;
+  const toolType = activeStep?.toolType || (toolName.includes("browser") ? "browser" : toolName.includes("shell") ? "shell" : "other");
+  const commandOrUrl = activeStep?.commandOrUrl || "";
+  const outputContent = activeStep?.outputSnippet || toolInfo?.detail || toolInfo?.content || "";
+  const previewImg = activeStep?.previewImageUrl;
 
   useEffect(() => {
     if (!previewImg) {
@@ -71,16 +86,42 @@ export function ToolLiveModal({ step, toolInfo, onClose, onTakeover }: ToolLiveM
         {/* 顶部标题栏 (1:1 原版 Minis Computer 经典规范) */}
         <div className="px-5 py-3.5 bg-[#2C2C2E]/80 border-b border-[#3A3A3C] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className={`w-2.5 h-2.5 rounded-full ${step?.status === "running" ? "bg-[#34C759] shadow-[0_0_8px_#34C759] animate-pulse" : "bg-[#34C759]"}`} />
+            <div className={`w-2.5 h-2.5 rounded-full ${activeStep?.status === "running" ? "bg-[#34C759] shadow-[0_0_8px_#34C759] animate-pulse" : "bg-[#34C759]"}`} />
             <span className="font-bold text-sm tracking-tight text-white flex items-center gap-1.5">
               <span>Minis Computer</span>
             </span>
             <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-[#8E8E93]">
               {toolName}
             </span>
+            {hasList && steps!.length > 1 && (
+              <span className="text-[11px] font-mono text-[#8E8E93]">
+                {resolvedIndex + 1}/{steps!.length}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
+            {/* 前后步骤导航 (对齐官方 ToolLiveSheet 详情页) */}
+            {hasList && steps!.length > 1 && (
+              <>
+                <button
+                  onClick={() => setIndex(Math.max(0, resolvedIndex - 1))}
+                  disabled={resolvedIndex <= 0}
+                  className="p-1.5 rounded-lg text-[#8E8E93] hover:text-white hover:bg-white/10 disabled:opacity-20 transition"
+                  title="上一步"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setIndex(Math.min(steps!.length - 1, resolvedIndex + 1))}
+                  disabled={resolvedIndex >= steps!.length - 1}
+                  className="p-1.5 rounded-lg text-[#8E8E93] hover:text-white hover:bg-white/10 disabled:opacity-20 transition"
+                  title="下一步"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </>
+            )}
             {/* 浏览器场景：手动接管 */}
             {isBrowser && commandOrUrl && onTakeover && (
               <button

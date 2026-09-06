@@ -942,7 +942,21 @@ export default function App() {
   };
 
   // 从历史会话消息中提取出最近的工具调用并恢复小电脑状态
+  // 同时把 tool result 消息的输出与图片快照按 tool_call_id 精确配对回来
   const extractToolStepsFromMessages = (msgs: ChatMessage[]): ToolStepStatus[] => {
+    // 1. 建立 tool_call_id -> result 映射 (含输出与 images 快照)
+    const resultByCallId = new Map<string, { output?: string; image?: string }>();
+    for (const m of msgs) {
+      if (m.role === "tool" && m.tool_call_id) {
+        const parsed = getToolDisplayInfo(m.content);
+        resultByCallId.set(m.tool_call_id, {
+          output: parsed.detail || m.content,
+          image: m.images?.[0],
+        });
+      }
+    }
+
+    // 2. 遍历 assistant 的 tool_calls，绑定对应 result
     const steps: ToolStepStatus[] = [];
     for (const m of msgs) {
       if (m.tool_calls && Array.isArray(m.tool_calls)) {
@@ -960,14 +974,21 @@ export default function App() {
               : stepType === "file"
                 ? (fnArgs?.path || "")
                 : "";
+          const callId = tc.id || `${fnName}-${Math.random()}`;
+          const result = resultByCallId.get(tc.id || "");
+          const output = result?.output;
+          const outputSnippet = output && output.length > 2000
+            ? output.slice(0, 2000) + "\n\n... [输出过长已截断]"
+            : output;
           steps.push({
-            id: tc.id || `${fnName}-${Math.random()}`,
+            id: callId,
             toolName: fnName,
             title: toolDisplayTitle(fnName),
             status: "success",
             toolType: stepType,
             commandOrUrl,
-            outputSnippet: undefined,
+            outputSnippet,
+            previewImageUrl: result?.image,
           });
         }
       }
@@ -1157,7 +1178,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.33");
+  const [appVersion, setAppVersion] = useState("1.13.34");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -1831,6 +1852,8 @@ export default function App() {
       if (activeStreamIdRef.current !== streamId) return;
       if (currentSessionId !== sid) return;
       setMessages(updatedHistory);
+      // 对话完成后，从权威历史重建小电脑工具步骤，保证与持久化消息一致
+      setToolSteps(extractToolStepsFromMessages(updatedHistory));
       loadSessions();
       loadUsage();
     } catch (err: any) {
@@ -3640,6 +3663,9 @@ export default function App() {
         <ToolLiveModal
           step={activeLiveModalStep}
           toolInfo={selectedToolDetail}
+          steps={activeLiveModalStep ? toolSteps : undefined}
+          activeIndex={activeLiveModalStep ? Math.max(0, toolSteps.findIndex(s => s.id === activeLiveModalStep.id)) : 0}
+          onStepChange={(i) => setActiveLiveModalStep(toolSteps[i] || null)}
           onClose={() => {
             setSelectedToolDetail(null);
             setActiveLiveModalStep(null);
