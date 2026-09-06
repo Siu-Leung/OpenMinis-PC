@@ -76,6 +76,105 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import { CodeBlock } from "./components/CodeBlock";
 import { ToolLiveModal } from "./components/ToolLiveModal";
+import { AttachmentCard } from "./components/AttachmentCard";
+
+type AttachmentKind = "image" | "video" | "audio" | "document" | "archive" | "binary";
+type AttachmentStatus = "loading" | "ready" | "failed";
+
+interface AttachmentMeta {
+  id: string;
+  name: string;
+  storedName: string;
+  sandboxPath: string;
+  minisUrl: string;
+  mimeType: string;
+  kind: AttachmentKind;
+  sizeBytes: number;
+  sizeStr: string;
+}
+
+interface AttachmentItem extends AttachmentMeta {
+  previewDataUrl?: string;
+  status: AttachmentStatus;
+  error?: string;
+}
+
+/** 官方移动端模型：每个会话保留自己的运行态，切换会话不停止后台运行。 */
+interface SessionRuntime {
+  sessionId: string;
+  streamId: string | null;
+  messages: ChatMessage[];
+  streamingText: string;
+  streamingThinking: string;
+  toolSteps: ToolStepStatus[];
+  status: string;
+  loading: boolean;
+  activeToolName: string | null;
+}
+
+function attachmentKindForName(name: string, mimeType = ""): AttachmentKind {
+  const mime = mimeType.toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  const ext = name.toLowerCase().split(".").pop() || "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff"].includes(ext)) return "image";
+  if (["mp4", "m4v", "mov", "webm", "avi", "mkv"].includes(ext)) return "video";
+  if (["mp3", "wav", "m4a", "ogg", "flac", "aac"].includes(ext)) return "audio";
+  if (["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz"].includes(ext)) return "archive";
+  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "xml", "yaml", "yml", "toml", "ini", "rs", "py", "js", "ts", "tsx", "jsx", "java", "kt", "swift", "c", "cc", "cpp", "h", "hpp", "go", "sh", "sql", "html", "css"].includes(ext)) return "document";
+  return "binary";
+}
+
+function attachmentSizeLabel(size: number): string {
+  if (size >= 1024 * 1024 * 1024) return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${size} B`;
+}
+
+function normalizeAttachment(raw: any, index = 0): AttachmentItem {
+  const name = String(raw?.name || raw?.originalName || raw?.original_name || `file-${index + 1}`);
+  const previewDataUrl = raw?.previewDataUrl || raw?.preview_data_url || raw?.dataUrl || raw?.data_url;
+  const rawMinisUrl = String(raw?.minisUrl || raw?.minis_url || "");
+  const rawSandboxPath = String(raw?.sandboxPath || raw?.sandbox_path || "");
+  const sandboxPath = rawSandboxPath || (rawMinisUrl.startsWith("minis://attachments/")
+    ? `/var/minis/attachments/${rawMinisUrl.slice("minis://attachments/".length)}`
+    : "");
+  const minisUrl = rawMinisUrl || (sandboxPath.startsWith("/var/minis/")
+    ? `minis://${sandboxPath.slice("/var/minis/".length)}`
+    : "");
+  const mimeType = String(raw?.mimeType || raw?.mime_type || "application/octet-stream");
+  const kind = (raw?.kind || (raw?.isMedia ? "image" : attachmentKindForName(name, mimeType))) as AttachmentKind;
+  const sizeBytes = Number(raw?.sizeBytes ?? raw?.size_bytes ?? 0) || 0;
+  return {
+    id: String(raw?.id || `attachment-${index}-${name}`),
+    name,
+    storedName: String(raw?.storedName || raw?.stored_name || sandboxPath.split("/").pop() || name),
+    sandboxPath,
+    minisUrl,
+    mimeType,
+    kind,
+    sizeBytes,
+    sizeStr: String(raw?.sizeStr || raw?.size_str || attachmentSizeLabel(sizeBytes)),
+    previewDataUrl: typeof previewDataUrl === "string" && previewDataUrl.startsWith("data:") ? previewDataUrl : undefined,
+    status: (raw?.status || "ready") as AttachmentStatus,
+    error: raw?.error,
+  };
+}
+
+type ContentBlockKind = "thinking" | "text" | "tool_use";
+
+interface ContentBlock {
+  kind: ContentBlockKind;
+  content?: string;
+  duration?: number;
+  id?: string;
+  tool?: string;
+  args?: any;
+  status?: "running" | "success" | "failed";
+  output?: string;
+}
 
 interface ChatMessage {
   role: "user" | "assistant" | "tool" | "system";
@@ -85,7 +184,9 @@ interface ChatMessage {
   tool_calls?: any;
   tool_call_id?: string;
   images?: string[];
-  files?: { name: string; url: string; sizeStr?: string }[];
+  files?: AttachmentMeta[];
+  /** 结构化内容块（对齐官方 AssistantBlock）。为空表示旧会话数据。 */
+  blocks?: ContentBlock[];
 }
 
 interface Provider {
@@ -211,18 +312,11 @@ interface MountedFolderItem {
   is_mounted: boolean;
 }
 
-interface AttachmentItem {
-  id: string;
-  name: string;
-  isMedia: boolean;
-  sizeStr: string;
-  dataUrl: string;
-}
-
 interface QueuedPrompt {
   id: string;
   text: string;
   attachments: AttachmentItem[];
+  sessionId: string | null;
 }
 
 interface EnvVarEntry {
@@ -258,6 +352,9 @@ export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
   images?: string[];
+  files?: AttachmentMeta[];
+  /** 结构化内容块：按到达顺序渲染 thinking / tool_use / text。 */
+  blocks?: ContentBlock[];
   thinking?: string;
   thinking_duration?: number;
   /** 该 turn 在原始 messages 数组中的起始索引 (用于重试/打断精确定位) */
@@ -290,6 +387,7 @@ function aggregateMessagesIntoTurns(messages: ChatMessage[]): ChatTurn[] {
         role: "user",
         content: m.content,
         images: m.images,
+        files: m.files,
         startMsgIdx: i,
         toolSteps: [],
       });
@@ -305,6 +403,12 @@ function aggregateMessagesIntoTurns(messages: ChatMessage[]): ChatTurn[] {
       }
       const info = getToolDisplayInfo(m.content);
       currentAssistantTurn.toolSteps.push(info);
+      // 恢复结构化工具块（旧会话可能没有 blocks，回退到 tool 消息聚合）。
+      if (m.blocks && m.blocks.length > 0) {
+        currentAssistantTurn.blocks = [...(currentAssistantTurn.blocks || []), ...m.blocks];
+      } else if (currentAssistantTurn.id === `turn-asst-${i}`) {
+        currentAssistantTurn.blocks = currentAssistantTurn.blocks || [];
+      }
       if (m.images?.length) {
         currentAssistantTurn.images = Array.from(new Set([
           ...(currentAssistantTurn.images || []),
@@ -326,6 +430,10 @@ function aggregateMessagesIntoTurns(messages: ChatMessage[]): ChatTurn[] {
       } else {
         if (m.thinking) currentAssistantTurn.thinking = m.thinking;
         if (m.thinking_duration) currentAssistantTurn.thinking_duration = m.thinking_duration;
+        // 恢复 assistant 消息的结构化块（思考 / 正文 / 已完成工具调用）。
+        if (m.blocks && m.blocks.length > 0) {
+          currentAssistantTurn.blocks = [...(currentAssistantTurn.blocks || []), ...m.blocks];
+        }
         if (m.images?.length) {
           currentAssistantTurn.images = Array.from(new Set([
             ...(currentAssistantTurn.images || []),
@@ -650,15 +758,17 @@ export default function App() {
   };
 
   // 小电脑交互回调
-  const handleComputerTakeover = (url: string) => {
-    // 打开内置交互式浏览器，手动处理验证码/登录
-    if (url) {
-      let u = url.trim();
-      if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
-      setBrowserUrl(u);
-      setCurrentNavUrl(u);
+  // 浏览器接管：连接 Agent 正在操作的宿主 Edge 会话（同一 profile / tab），
+  // 不再用 iframe 重新打开网址（官方 BrowserTabPool：Agent 与用户共享同一浏览器状态）。
+  const handleComputerTakeover = async (url: string) => {
+    const target = (url || "").trim();
+    if (!target) return;
+    try {
+      await invoke("browser_takeover", { url: target });
+    } catch (err) {
+      console.error("接管浏览器失败:", err);
+      alert(`接管浏览器失败: ${err}`);
     }
-    setShowBrowserWindow(true);
   };
 
   // 工具步骤折叠状态 (Turn 级)
@@ -703,7 +813,8 @@ export default function App() {
     if (loading) {
       clearTypingBuffer();
       try {
-        await invoke("abort_agent_turn");
+        // 旧重试路径同样只停止当前流，避免误停其它会话。
+      await invoke("abort_agent_turn", { streamId: activeStreamIdRef.current });
       } catch (e) {
         console.error("打断生成失败:", e);
       }
@@ -1051,30 +1162,7 @@ export default function App() {
     if (files.length === 0) return;
 
     for (const file of files) {
-      if (file.type.startsWith("image/")) {
-        processFile(file);
-      }
-
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const base64Data = reader.result as string;
-        const isMedia = file.type.startsWith("image/") || file.type.startsWith("audio/") || file.type.startsWith("video/");
-        try {
-          await invoke("upload_chat_attachment", {
-            name: file.name,
-            base64Data,
-            isMedia,
-          });
-          const targetPath = isMedia ? `/var/minis/attachments/${file.name}` : `/var/minis/workspace/${file.name}`;
-          if (!file.type.startsWith("image/")) {
-            setInput(prev => prev ? `${prev}\n[已附加文件: ${targetPath}]` : `请分析该文件：${targetPath}`);
-          }
-        } catch (err) {
-          console.error("上传附件失败:", err);
-          alert(`上传文件 ${file.name} 失败: ${err}`);
-        }
-      };
-      reader.readAsDataURL(file);
+      await addPendingAttachment(file);
     }
   };
 
@@ -1083,6 +1171,7 @@ export default function App() {
   const [input, setInput] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(false);
   const [agentStatus, setAgentStatus] = useState<string>("idle");
+  const [runningSessionIds, setRunningSessionIds] = useState<string[]>([]);
   const [streamingText, setStreamingText] = useState<string>("");
   const [streamingThinking, setStreamingThinking] = useState<string>("");
   const [thinkingDuration, setThinkingDuration] = useState<number>(0);
@@ -1095,6 +1184,56 @@ export default function App() {
   const typingGenerationRef = useRef(0);
   const activeStreamIdRef = useRef<string | null>(null);
   const activeStreamSessionRef = useRef<string | null>(null);
+  // 官方移动端模型：正在运行的会话与当前显示会话分离，按 session 保存运行态。
+  const currentSessionIdRef = useRef<string | null>(null);
+  const runningSessionsRef = useRef<Map<string, SessionRuntime>>(new Map());
+  const sessionLoadGenerationRef = useRef<number>(0);
+
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  // 保存当前会话运行态：切走或停止时调用，避免流状态被全局覆盖。
+  const snapshotRunningSession = (sessionId: string | null) => {
+    if (!sessionId) return;
+    runningSessionsRef.current.set(sessionId, {
+      sessionId,
+      streamId: activeStreamIdRef.current,
+      messages,
+      streamingText,
+      streamingThinking,
+      toolSteps,
+      status: agentStatus,
+      loading,
+      activeToolName,
+    });
+  };
+
+  // 恢复目标会话运行态：运行中会话恢复流式文本与工具状态，空闲会话恢复历史消息。
+  const restoreRunningSession = (sessionId: string) => {
+    const runtime = runningSessionsRef.current.get(sessionId);
+    if (runtime) {
+      setMessages(runtime.messages);
+      setStreamingText(runtime.streamingText);
+      setStreamingThinking(runtime.streamingThinking);
+      setToolSteps(runtime.toolSteps);
+      setAgentStatus(runtime.status);
+      setActiveToolName(runtime.activeToolName);
+      setLoading(runtime.loading);
+      activeStreamIdRef.current = runtime.streamId;
+      activeStreamSessionRef.current = runtime.loading ? sessionId : null;
+      return;
+    }
+    setMessages([]);
+    setStreamingText("");
+    setStreamingThinking("");
+    setToolSteps([]);
+    setAgentStatus("idle");
+    setActiveToolName(null);
+    setLoading(false);
+    activeStreamIdRef.current = null;
+    activeStreamSessionRef.current = null;
+  };
   const [fallbackToast, setFallbackToast] = useState<string | null>(null);
 
   // 附件与拖拽
@@ -1105,6 +1244,7 @@ export default function App() {
 
   // 展开与交互状态
   const [expandedThinking, setExpandedThinking] = useState<{ [key: number]: boolean }>({});
+  const [expandedThinkingBlocks, setExpandedThinkingBlocks] = useState<{ [key: string]: boolean }>({});
   const [expandedTools, setExpandedTools] = useState<{ [key: number]: boolean }>({});
   const [expandedUsageModels, setExpandedUsageModels] = useState<{ [key: string]: boolean }>({});
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
@@ -1307,9 +1447,20 @@ export default function App() {
   }, [agentStatus]);
 
   useEffect(() => {
-    invoke<boolean>("check_sandbox_status").then(ready => {
+    // 重启后续跑：启用 WSL 后若已就绪，自动完成剩余沙箱导入与加固
+    (async () => {
+      try {
+        const resumed = await invoke<boolean>("resume_bootstrap_sandbox");
+        if (resumed) {
+          console.info("[Bootstrap] 重启后自动续跑沙箱初始化完成");
+        }
+      } catch (e) {
+        // 续跑失败不阻塞启动，用户可在设置中手动重试
+        console.warn("[Bootstrap] 续跑沙箱初始化未执行:", e);
+      }
+      const ready = await invoke<boolean>("check_sandbox_status").catch(() => false);
       setSandboxReady(ready);
-    }).catch(() => setSandboxReady(false));
+    })();
 
     loadSessions();
     loadModelGroups();
@@ -1325,9 +1476,20 @@ export default function App() {
 
   // 监听 Agent 流式事件
   useEffect(() => {
-    const unlistenPromise = listen<{ stream_id: string; event_type: string; content: string }>("agent-stream", event => {
+    const unlistenPromise = listen<{ stream_id: string; session_id?: string; event_type: string; content: string }>("agent-stream", event => {
       const { stream_id, event_type, content } = event.payload;
+      const streamSessionId = event.payload.session_id || activeStreamSessionRef.current;
       if (!stream_id || stream_id !== activeStreamIdRef.current) return;
+      // 事件属于某个会话；若当前显示会话已切换，仍然更新对应会话的运行态，不污染当前视图。
+      if (streamSessionId && streamSessionId !== currentSessionIdRef.current) {
+        const runtime = runningSessionsRef.current.get(streamSessionId);
+        if (runtime) {
+          if (event_type === "thinking") runtime.streamingThinking += content;
+          else if (event_type === "status") runtime.status = content;
+          else if (event_type === "stopped") runtime.status = "stopping";
+        }
+        return;
+      }
       if (event_type === "status") {
         setAgentStatus(content);
         if (content === "answering") {
@@ -1341,9 +1503,21 @@ export default function App() {
       } else if (event_type === "thinking") {
         setAgentStatus("thinking");
         setStreamingThinking(prev => prev + content);
+        // 同步到当前会话运行态，切换会话返回后继续可见
+        if (streamSessionId) {
+          const runtime = runningSessionsRef.current.get(streamSessionId);
+          if (runtime) {
+            runtime.streamingThinking += content;
+            runtime.status = "thinking";
+          }
+        }
       } else if (event_type === "token") {
         setAgentStatus("answering");
         enqueueStreamingText(content, typingGenerationRef.current);
+        if (streamSessionId) {
+          const runtime = runningSessionsRef.current.get(streamSessionId);
+          if (runtime) runtime.status = "answering";
+        }
       } else if (event_type === "tool_start") {
         // 新版事件: content = { tool, args }, 旧版兼容: content = "正在调用: xxx"
         let toolName = "";
@@ -1646,16 +1820,10 @@ export default function App() {
 
   const handleImportFilePaths = async (paths: string[]) => {
     try {
-      const imported = await invoke<AttachmentItem[]>("import_local_files_by_path", { paths });
-      if (imported && imported.length > 0) {
-        setAttachments(prev => [...prev, ...imported]);
-        const refs = imported
-          .map(item => {
-            const p = item.isMedia ? `/var/minis/attachments/${item.name}` : `/var/minis/workspace/${item.name}`;
-            return `[已放入沙箱: ${p}]`;
-          })
-          .join("\n");
-        setInput(prev => prev ? `${prev}\n${refs}` : `请帮我分析这些文件：\n${refs}`);
+      const imported = (await invoke<any[]>("import_local_files_by_path", { paths })) || [];
+      const normalized = imported.map(normalizeAttachment);
+      if (normalized.length > 0) {
+        setAttachments(prev => [...prev, ...normalized]);
       }
     } catch (err) {
       console.error("导入文件失败:", err);
@@ -1676,25 +1844,103 @@ export default function App() {
     }
   };
 
-  const processFile = (file: File) => {
-    const isMedia = file.type.startsWith("image/");
-    const sizeStr = file.size > 1024 * 1024 ? `${(file.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.round(file.size / 1024)} KB`;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setAttachments(prev => [
-        ...prev,
-        { id: Math.random().toString(36).substring(7), name: file.name, dataUrl: reader.result as string, isMedia, sizeStr }
-      ]);
+  // 统一附件入口：所有类型先登记为可见附件，再上传沙箱并回填真实路径。
+  const addPendingAttachment = async (file: File) => {
+    const id = `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const placeholder: AttachmentItem = {
+      id,
+      name: file.name,
+      storedName: file.name,
+      sandboxPath: "",
+      minisUrl: "",
+      mimeType: file.type || "application/octet-stream",
+      kind: attachmentKindForName(file.name, file.type),
+      sizeBytes: file.size,
+      sizeStr: attachmentSizeLabel(file.size),
+      status: "loading",
+      previewDataUrl: file.type.startsWith("image/") ? await readFileAsDataUrl(file) : undefined,
     };
-    reader.readAsDataURL(file);
+    setAttachments(prev => [...prev, placeholder]);
+
+    try {
+      const saved = await invoke<any>("upload_chat_attachment", {
+        name: file.name,
+        base64Data: placeholder.previewDataUrl || (await readFileAsDataUrl(file)),
+      });
+      const normalized = normalizeAttachment(saved, 0);
+      setAttachments(prev => prev.map(item => (
+        item.id === id
+          ? {
+            ...normalized,
+            id,
+            name: file.name,
+            previewDataUrl: normalized.previewDataUrl || placeholder.previewDataUrl,
+          }
+          : item
+      )));
+    } catch (err) {
+      const message = String(err);
+      setAttachments(prev => prev.map(item => (
+        item.id === id ? { ...item, status: "failed", error: message } : item
+      )));
+      console.error("上传附件失败:", err);
+      alert(`上传文件 ${file.name} 失败: ${message}`);
+    }
   };
 
+  const processFile = (file: File) => {
+    addPendingAttachment(file);
+  };
+
+  const readFileAsDataUrl = (file: File): Promise<string> => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+
   // 停止当前 Agent 生成流
+  // 统一会话切换：保存当前运行态，恢复目标运行态，并用代际号防止旧加载覆盖新会话。
+  const switchToSession = (sessionId: string) => {
+    const outgoingId = currentSessionIdRef.current;
+    if (outgoingId && outgoingId !== sessionId) {
+      snapshotRunningSession(outgoingId);
+    }
+    currentSessionIdRef.current = sessionId;
+    setCurrentSessionId(sessionId);
+    restoreRunningSession(sessionId);
+
+    const generation = ++sessionLoadGenerationRef.current;
+    invoke<ChatMessage[]>("get_session_messages", { id: sessionId })
+      .then(msgs => {
+        if (generation !== sessionLoadGenerationRef.current) return;
+        if (currentSessionIdRef.current !== sessionId) return;
+        const runtime = runningSessionsRef.current.get(sessionId);
+        if (runtime?.loading) {
+          setMessages(runtime.messages);
+          setToolSteps(runtime.toolSteps);
+          return;
+        }
+        const loaded = msgs || [];
+        setMessages(loaded);
+        setToolSteps(extractToolStepsFromMessages(loaded));
+      })
+      .catch(err => {
+        console.error("加载会话消息失败:", err);
+      });
+  };
+
   const handleStopGeneration = async () => {
     if (!loading || !activeStreamIdRef.current) return;
+    const stoppedSessionId = activeStreamSessionRef.current;
     setAgentStatus("stopping");
     try {
-      await invoke("abort_agent_turn");
+      // 只停止当前查看会话对应的流，避免误停后台运行中的其他会话。
+      await invoke("abort_agent_turn", { streamId: activeStreamIdRef.current });
+      if (stoppedSessionId) {
+        runningSessionsRef.current.delete(stoppedSessionId);
+        setRunningSessionIds(prev => prev.filter(id => id !== stoppedSessionId));
+      }
     } catch (e) {
       console.error("停止生成失败:", e);
       setAgentStatus("answering");
@@ -1724,10 +1970,12 @@ export default function App() {
     if (!providersLoaded) return;
 
     if (loading && !queuedPrompt) {
+      const queuedSessionId = currentSessionIdRef.current ?? currentSessionId ?? null;
       const queued: QueuedPrompt = {
         id: crypto.randomUUID(),
         text: promptText,
         attachments: promptAttachments.map(item => ({ ...item })),
+        sessionId: queuedSessionId,
       };
       promptQueueRef.current = [...promptQueueRef.current, queued];
       setPromptQueue(promptQueueRef.current);
@@ -1760,8 +2008,19 @@ export default function App() {
       setSessions(prev => [optimisticSession, ...prev.filter(session => session.id !== sid)]);
     }
 
-    const userImages = promptAttachments.filter(a => a.isMedia).map(a => a.dataUrl);
-    const userFiles = promptAttachments.filter(a => !a.isMedia).map(a => ({ name: a.name, url: a.dataUrl, sizeStr: a.sizeStr }));
+    const readyAttachments = promptAttachments.filter(a => a.status === "ready" && !!a.sandboxPath);
+    const userImages = readyAttachments.filter(a => a.kind === "image" && a.previewDataUrl).map(a => a.previewDataUrl as string);
+    const userFiles: AttachmentMeta[] = readyAttachments.map(a => ({
+      id: a.id,
+      name: a.name,
+      storedName: a.storedName,
+      sandboxPath: a.sandboxPath,
+      minisUrl: a.minisUrl,
+      mimeType: a.mimeType,
+      kind: a.kind,
+      sizeBytes: a.sizeBytes,
+      sizeStr: a.sizeStr,
+    }));
 
     const userMsg: ChatMessage = {
       role: "user",
@@ -1781,6 +2040,10 @@ export default function App() {
     const streamId = crypto.randomUUID();
     activeStreamIdRef.current = streamId;
     activeStreamSessionRef.current = sid;
+    currentSessionIdRef.current = sid;
+    // 记录运行中的会话，便于切换时保留后台运行态并显示运行指示器。
+    setRunningSessionIds(prev => (prev.includes(sid) ? prev : [...prev, sid]));
+    snapshotRunningSession(sid);
     typingGenerationRef.current += 1;
     const streamGeneration = typingGenerationRef.current;
     typingBufferRef.current = "";
@@ -1850,14 +2113,19 @@ export default function App() {
       completedHistory = updatedHistory;
       await waitForTypingDrain(streamGeneration);
       if (activeStreamIdRef.current !== streamId) return;
-      if (currentSessionId !== sid) return;
+      if (currentSessionIdRef.current !== sid) return;
       setMessages(updatedHistory);
       // 对话完成后，从权威历史重建小电脑工具步骤，保证与持久化消息一致
       setToolSteps(extractToolStepsFromMessages(updatedHistory));
+      // 会话运行结束：清理该会话运行态，避免指示器残留与过期状态被恢复。
+      runningSessionsRef.current.delete(sid);
+      setRunningSessionIds(prev => prev.filter(id => id !== sid));
       loadSessions();
       loadUsage();
     } catch (err: any) {
       if (activeStreamIdRef.current !== streamId) return;
+      runningSessionsRef.current.delete(sid);
+      setRunningSessionIds(prev => prev.filter(id => id !== sid));
       if (createdOptimisticSession) {
         setSessions(prev => prev.filter(session => session.id !== sid));
         if (currentSessionId === sid) setCurrentSessionId(null);
@@ -1969,12 +2237,7 @@ export default function App() {
                           <div
                             key={s.id}
                             onClick={() => {
-                              invoke<ChatMessage[]>("get_session_messages", { id: s.id }).then(msgs => {
-                                setMessages(msgs);
-                                setCurrentSessionId(s.id);
-                                const steps = extractToolStepsFromMessages(msgs);
-                                setToolSteps(steps);
-                              });
+                              switchToSession(s.id);
                             }}
                             onContextMenu={e => handleContextMenu(e, s)}
                             className={`group flex items-center gap-2.5 px-3 py-2.5 mx-1.5 rounded-xl cursor-pointer transition select-none ${
@@ -2054,12 +2317,7 @@ export default function App() {
                           <div
                             key={s.id}
                             onClick={() => {
-                              invoke<ChatMessage[]>("get_session_messages", { id: s.id }).then(msgs => {
-                                setMessages(msgs);
-                                setCurrentSessionId(s.id);
-                                const steps = extractToolStepsFromMessages(msgs);
-                                setToolSteps(steps);
-                              });
+                              switchToSession(s.id);
                             }}
                             onContextMenu={e => handleContextMenu(e, s)}
                             className={`group flex items-center gap-2.5 px-3 py-2.5 mx-1.5 rounded-xl cursor-pointer transition select-none ${
@@ -2176,11 +2434,27 @@ export default function App() {
                 <PanelLeft className="w-5 h-5" />
               </button>
             )}
-            {/* 沙箱就绪绿点 */}
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-black/5 dark:bg-white/5 text-[10px] font-mono text-[#8E8E93]">
-              <div className="w-1.5 h-1.5 rounded-full bg-[#34C759] shadow-[0_0_6px_#34C759]" />
-              <span className="hidden md:inline">Sandbox Ready</span>
-            </div>
+            {/* 沙箱状态指示（真实反映检测结果：就绪 / 未安装 / 检测中） */}
+            <button
+              onClick={() => setSettingsView("rootfs")}
+              title={sandboxReady ? "沙箱已就绪，点击查看详情" : "沙箱未就绪，点击前往配置"}
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono transition ${
+                sandboxReady
+                  ? "bg-black/5 dark:bg-white/5 text-[#8E8E93]"
+                  : "bg-[#FF453A]/10 text-[#FF453A]"
+              }`}
+            >
+              <div
+                className={`w-1.5 h-1.5 rounded-full ${
+                  sandboxReady
+                    ? "bg-[#34C759] shadow-[0_0_6px_#34C759]"
+                    : "bg-[#FF453A] shadow-[0_0_6px_#FF453A] animate-pulse"
+                }`}
+              />
+              <span className="hidden md:inline">
+                {sandboxReady ? "Sandbox Ready" : "Sandbox Not Ready"}
+              </span>
+            </button>
           </div>
 
           {/* 顶栏中心：当前会话标题与快捷重命名 */}
@@ -2440,6 +2714,17 @@ export default function App() {
               if (turn.role === "user") {
                 return (
                   <div key={turn.id} data-turn-role="user" onContextMenu={e => handleMessageContextMenu(e, turnIdx, turn)} className="flex flex-col items-end space-y-2 group select-text">
+                    {turn.files && turn.files.length > 0 && (
+                      <div className="flex flex-wrap gap-2 justify-end max-w-[80%]">
+                        {turn.files.map((file, fileIdx) => (
+                          <AttachmentCard
+                            key={`${file.id || file.sandboxPath}-${fileIdx}`}
+                            attachment={{ ...file, status: "ready" }}
+                            compact
+                          />
+                        ))}
+                      </div>
+                    )}
                     {turn.images && turn.images.length > 0 && (
                       <div className="flex flex-wrap gap-2 justify-end max-w-[80%]">
                         {turn.images.map((img, idx) => (
@@ -2475,8 +2760,92 @@ export default function App() {
                     </span>
                   </div>
 
-                  {/* 1. 深度思考折叠条 */}
-                  {turn.thinking && (
+                  {/* 1. 结构化内容块（官方 AssistantBlock 顺序：thinking / tool_use / text） */}
+                  {turn.blocks && turn.blocks.length > 0 && (
+                    <div className="space-y-1">
+                      {turn.blocks.map((block, bIdx) => {
+                        if (block.kind === "thinking") {
+                          const key = `${turn.id}-think-${bIdx}`;
+                          const open = !!expandedThinkingBlocks[key];
+                          const count = (block.content || "").length;
+                          return (
+                            <div key={key} className="max-w-2xl select-none">
+                              <div
+                                onClick={() => setExpandedThinkingBlocks(prev => ({ ...prev, [key]: !prev[key] }))}
+                                className="inline-flex items-center gap-1.5 text-xs text-[#0A84FF] cursor-pointer hover:opacity-80 py-1 transition font-semibold"
+                              >
+                                <Brain className="w-4 h-4 text-[#0A84FF]" />
+                                <span>深度思考</span>
+                                {block.duration ? <span className="text-[11px] text-[#8E8E93] font-normal">({block.duration.toFixed(1)}s)</span> : null}
+                                {count > 0 && <span className="text-[10px] text-[#8E8E93] font-mono">{count > 1000 ? `${Math.floor(count / 1000)}K` : count}</span>}
+                                {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                              </div>
+                              {open && (
+                                <div className="mt-1 pl-3 py-1 border-l-2 border-[#0A84FF]/60 text-xs text-[#8E8E93] whitespace-pre-wrap leading-relaxed font-mono bg-[#F2F2F7]/50 dark:bg-[#1C1C1E]/30 rounded-r-xl p-2.5 max-h-[300px] overflow-y-auto">
+                                  {block.content}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (block.kind === "tool_use") {
+                          return (
+                            <div key={`${turn.id}-tool-${block.id || bIdx}`} className="max-w-2xl select-none">
+                              <div
+                                onClick={() => setSelectedToolDetail({
+                                  id: block.id || `${block.tool}-${bIdx}`,
+                                  toolName: block.tool || "tool_use",
+                                  title: toolDisplayTitle(block.tool || "tool_use"),
+                                  status: block.status === "failed" ? "failed" : "success",
+                                  toolType: inferToolType(block.tool || "tool_use"),
+                                  commandOrUrl: block.args?.url || block.args?.command || block.args?.path || "",
+                                  outputSnippet: block.output || "",
+                                })}
+                                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/90 dark:bg-[#18181A] border border-[#E5E5EA] dark:border-[#2C2C2E] hover:border-[#0A84FF]/60 text-xs text-[#8E8E93] cursor-pointer transition shadow-sm"
+                                title="点击查看执行详情"
+                              >
+                                <Zap className="w-3.5 h-3.5 text-[#FF9F0A]" />
+                                <span className="font-mono text-xs text-[#1C1C1E] dark:text-[#E4E4E7] font-medium truncate max-w-md">
+                                  {toolDisplayTitle(block.tool || "tool_use")}
+                                </span>
+                                <span className="text-[10px] text-[#8E8E93] hover:text-[#0A84FF] font-semibold">详情 →</span>
+                              </div>
+                            </div>
+                          );
+                        }
+                        return block.content ? (
+                          <div key={`${turn.id}-text-${bIdx}`} className="prose dark:prose-invert max-w-none text-[15px] leading-relaxed text-[#1C1C1E] dark:text-[#F4F4F5]">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm, remarkMath]}
+                              rehypePlugins={[rehypeKatex]}
+                              components={{
+                                code({ inline, className, children, ...props }: any) {
+                                  const match = /language-(\w+)/.exec(className || "");
+                                  const codeText = String(children).replace(/\n$/, "");
+                                  if (!inline && match) {
+                                    return <CodeBlock language={match[1]} code={codeText} />;
+                                  }
+                                  return (
+                                    <code className="bg-[#F2F2F7] dark:bg-[#34343A] px-1.5 py-0.5 rounded text-[13px] font-mono text-[#FF9500] dark:text-[#FF9F0A]" {...props}>
+                                      {children}
+                                    </code>
+                                  );
+                                },
+                                img({ src, alt, ...props }: any) {
+                                  return <MarkdownImage src={src} alt={alt} {...props} />;
+                                }
+                              }}
+                            >
+                              {block.content}
+                            </ReactMarkdown>
+                          </div>
+                        ) : null;
+                      })}
+                    </div>
+                  )}
+
+                  {/* 1b. 旧会话回退：无结构化块时仍显示单一思考字段 */}
+                  {(!turn.blocks || turn.blocks.length === 0) && turn.thinking && (
                     <div className="mb-1 max-w-2xl select-none">
                       <div
                         onClick={() => setExpandedThinking(prev => ({ ...prev, [turnIdx]: !prev[turnIdx] }))}
@@ -2498,8 +2867,8 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* 2. 工具调用步骤聚合胶囊 (彻底消灭 10 条刷屏！) */}
-                  {turn.toolSteps.length > 0 && (
+                  {/* 2. 旧工具胶囊聚合（仅无结构化块时使用） */}
+                  {(!turn.blocks || turn.blocks.length === 0) && turn.toolSteps.length > 0 && (
                     <div className="my-1 max-w-2xl select-none">
                       {turn.toolSteps.length === 1 ? (
                         <div
@@ -2748,25 +3117,12 @@ export default function App() {
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1 border-b border-[#E5E5EA] dark:border-[#2C2C2E] pb-2">
                 {attachments.map(att => (
-                  <div key={att.id} className="relative group flex items-center gap-2 p-1.5 bg-[#F2F2F7] dark:bg-[#141416] border border-[#E5E5EA] dark:border-[#2C2C2E] rounded-xl text-xs">
-                    {att.isMedia ? (
-                      <img src={att.dataUrl} alt={att.name} className="w-10 h-10 rounded-lg object-cover" />
-                    ) : (
-                      <div className="w-10 h-10 rounded-lg bg-[#2C2C2E] flex items-center justify-center">
-                        <FileText className="w-5 h-5 text-[#32ADE6]" />
-                      </div>
-                    )}
-                    <div className="max-w-[120px] truncate text-[11px] pr-3">
-                      <div className="truncate text-black dark:text-white font-medium">{att.name}</div>
-                      <div className="text-[10px] text-[#8E8E93]">{att.sizeStr}</div>
-                    </div>
-                    <button
-                      onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
-                      className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#2C2C2E] hover:bg-[#FF453A] rounded-full flex items-center justify-center text-white transition"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
+                  <AttachmentCard
+                    key={att.id}
+                    attachment={att}
+                    compact
+                    onRemove={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
+                  />
                 ))}
               </div>
             )}
@@ -2781,23 +3137,9 @@ export default function App() {
                   const files = e.target.files;
                   if (!files) return;
                   Array.from(files).forEach(file => {
-                    const reader = new FileReader();
-                    reader.onload = async () => {
-                      const b64 = reader.result as string;
-                      const isMedia = file.type.startsWith("image/");
-                      setAttachments(prev => [
-                        ...prev,
-                        {
-                          id: Math.random().toString(36).slice(2),
-                          name: file.name,
-                          isMedia,
-                          sizeStr: `${Math.round(file.size / 1024)} KB`,
-                          dataUrl: b64,
-                        }
-                      ]);
-                    };
-                    reader.readAsDataURL(file);
+                    addPendingAttachment(file);
                   });
+                  e.target.value = "";
                 }}
               />
 
@@ -3871,20 +4213,32 @@ export default function App() {
             </div>
 
             <div className="flex-1 bg-white relative flex flex-col">
-              <div className="bg-[#FFF3CD] text-[#856404] px-4 py-1.5 text-xs flex items-center justify-between border-b border-[#FFEEBA]">
-                <span>💡 必应、百度等大型网站默认禁止第三方内嵌。如遇下方提示“拒绝连接”，请点击右上角蓝色按钮在系统浏览器中浏览。</span>
+              <div className="flex-1 bg-white relative flex flex-col items-center justify-center gap-3">
+                <div className="text-sm text-[#3C3C43] opacity-70 text-center px-6">
+                  Agent 正在通过宿主浏览器（Edge / CDP）操作此页面。
+                  <br />
+                  点击下方按钮接管真实浏览器标签页，与 Agent 共享登录态与页面状态。
+                </div>
+                <button
+                  onClick={async () => {
+                    try {
+                      const snap = await invoke<any>("browser_takeover", { url: currentNavUrl });
+                      if (snap?.url) setCurrentNavUrl(snap.url);
+                    } catch (e: any) {
+                      setFallbackToast(`接管浏览器失败：${e?.message || e}`);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[#0A84FF] text-white text-xs font-semibold hover:bg-[#0071E3] transition"
+                >
+                  接管真实浏览器标签页
+                </button>
                 <button
                   onClick={() => invoke("open_external_url", { url: currentNavUrl })}
-                  className="underline font-bold text-xs"
+                  className="underline text-xs text-[#856404]"
                 >
-                  立即在系统浏览器打开
+                  或立即在系统浏览器打开
                 </button>
               </div>
-              <iframe
-                src={currentNavUrl}
-                className="w-full flex-1 border-none"
-                title="Minis Web Preview"
-              />
             </div>
           </div>
         </div>

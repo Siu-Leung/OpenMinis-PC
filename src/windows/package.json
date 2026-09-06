@@ -1,6 +1,6 @@
 {
   "name": "openminis-windows",
-  "version": "1.13.35",
+  "version": "1.13.36",
   "description": "OpenMinis for Windows (v1.13.0.35 - OpenMinis Windows 体验版)",
   "private": true,
   "scripts": {

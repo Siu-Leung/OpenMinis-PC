@@ -133,7 +133,10 @@ impl SandboxManager {
                 } else {
                     stdout
                 };
-                text.contains(&self.distro_name)
+                // 必须整行精确匹配，避免 OpenMinisSandboxOld 之类被误判为已安装
+                text.lines()
+                    .map(|line| line.trim().trim_end_matches(char::from(0)))
+                    .any(|line| line == self.distro_name)
             }
             Err(_) => false,
         }
@@ -157,30 +160,159 @@ impl SandboxManager {
             } else {
                 stdout
             };
-            text.contains(&self.distro_name)
+            text.lines()
+                .map(|line| line.trim().trim_end_matches(char::from(0)))
+                .any(|line| line == self.distro_name)
         } else {
             false
         }
     }
 
-/// 全自动一键初始化 WSL2 沙箱（无需用户打开 PowerShell 敲命令）
-    pub async fn auto_initialize(&self, app: &AppHandle) -> Result<(), String> {
-        let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "正在检查系统 WSL 环境...", "percent": 10 }));
+    /// 引导状态文件路径（用于重启后自动续跑）
+    fn bootstrap_state_path() -> PathBuf {
+        let base = directories::ProjectDirs::from("com", "openminis", "OpenMinis")
+            .map(|d| d.data_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(r"C:\OpenMinis"));
+        base.join("bootstrap_state.json")
+    }
 
-        // 1. 检查 WSL 是否存在
-        let mut wsl_cmd = Self::silent_command("wsl");
-        wsl_cmd.arg("-l");
-        let wsl_available = match wsl_cmd.output().await {
-            Ok(_) => true,
+    /// 读取当前引导阶段（None 表示无待办）
+    pub fn read_bootstrap_stage() -> Option<String> {
+        let content = std::fs::read_to_string(Self::bootstrap_state_path()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+        value
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+    }
+
+    /// 写入引导阶段
+    fn write_bootstrap_stage(stage: &str) {
+        let path = Self::bootstrap_state_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let data = serde_json::json!({
+            "stage": stage,
+            "distro": "OpenMinisSandbox",
+            "ts": chrono::Utc::now().timestamp(),
+        });
+        let _ = std::fs::write(path, data.to_string());
+    }
+
+    /// 清除引导状态
+    fn clear_bootstrap_stage() {
+        let _ = std::fs::remove_file(Self::bootstrap_state_path());
+    }
+
+    /// 真实检测 WSL2 是否就绪（避免 wsl.exe 空壳存根误判）
+    pub async fn detect_wsl_ready() -> bool {
+        let mut cmd = Self::silent_command("wsl");
+        cmd.arg("--status");
+        match cmd.output().await {
+            Ok(out) => {
+                if !out.status.success() {
+                    return false;
+                }
+                let all = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                // 输出帮助/用法文本说明子命令不可用（WSL 平台未真正启用）
+                if all.contains("Usage") || all.contains("用法") || all.contains("用法:") {
+                    return false;
+                }
+                true
+            }
             Err(_) => false,
-        };
+        }
+    }
 
-        if !wsl_available {
-            let err = "系统未检测到 WSL 运行时。请在 Windows 搜索框输入 PowerShell 并右键【以管理员身份运行】，执行：wsl --install --no-distribution，然后重启电脑。";
-            let _ = app.emit("sandbox-init-error", err);
-            return Err(err.to_string());
+    /// 启用 WSL2 所需 Windows 可选功能（需管理员权限，触发 UAC；启用后必须重启）
+    pub async fn enable_wsl_features() -> Result<(), String> {
+        let temp_dir = std::env::var("TEMP").unwrap_or_else(|_| r"C:\Temp".to_string());
+        let script_path = std::path::Path::new(&temp_dir).join("openminis_enable_wsl.ps1");
+        let script = "$ErrorActionPreference = 'Stop'
+try {
+    $f1 = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -ErrorAction SilentlyContinue
+    $f2 = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -ErrorAction SilentlyContinue
+    if ($f1 -or $f2) {
+        if ($f1 -and $f1.State -ne 'Enabled') { Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -NoRestart | Out-Null }
+        if ($f2 -and $f2.State -ne 'Enabled') { Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -NoRestart | Out-Null }
+    } else {
+        dism.exe /Online /Enable-Feature /FeatureName:Microsoft-Windows-Subsystem-Linux /All /NoRestart | Out-Null
+        dism.exe /Online /Enable-Feature /FeatureName:VirtualMachinePlatform /All /NoRestart | Out-Null
+    }
+} catch { Write-Error \"enable failed: $_\"; exit 1 }
+try { wsl --set-default-version 2 | Out-Null } catch {}
+exit 0
+";
+        std::fs::write(&script_path, script).map_err(|e| format!("写入启用脚本失败: {}", e))?;
+
+        let arg_list = format!(
+            "'-NoProfile','-ExecutionPolicy','Bypass','-File','{}'",
+            script_path.to_string_lossy().replace("'", "''")
+        );
+        let cmdline = format!(
+            "Start-Process powershell -Verb RunAs -Wait -ArgumentList {}; exit $LASTEXITCODE",
+            arg_list
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &cmdline]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd.output().map_err(|e| format!("启动提权进程失败: {}", e))?;
+        if !out.status.success() {
+            return Err("用户取消了 UAC 提权，或启用失败".to_string());
+        }
+        Ok(())
+    }
+
+    /// 全自动一键初始化 WSL2 沙箱：检测 → 启用(管理员/重启) → 重启后自动续跑导入与加固
+    pub async fn auto_initialize(&self, app: &AppHandle) -> Result<(), String> {
+        let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "正在真实检测系统 WSL2 底层环境...", "percent": 10 }));
+
+        // 1. 真实检测 WSL2（避免 wsl.exe 空壳存根误判）
+        if !Self::detect_wsl_ready().await {
+            let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "WSL2 尚未启用，正在请求管理员权限启用系统组件（请在 UAC 提示中允许）...", "percent": 12 }));
+            if let Err(e) = Self::enable_wsl_features().await {
+                let err = format!(
+                    "启用 WSL2 系统组件失败：{}。请以管理员身份运行 PowerShell 执行：wsl --install --no-distribution，重启电脑后再打开 OpenMinis 点击【一键配置沙箱】。",
+                    e
+                );
+                let _ = app.emit("sandbox-init-error", &err);
+                return Err(err);
+            }
+            // 启用后必须重启；写入状态，重启后自动续跑
+            Self::write_bootstrap_stage("wait_reboot");
+            let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "已启用 WSL2 系统组件。请重启电脑，重启后再次打开 OpenMinis 将自动继续完成沙箱导入与配置。", "percent": 15, "need_reboot": true }));
+            return Ok(());
         }
 
+        // 已就绪：执行导入与加固
+        self.finish_initialize(app).await
+    }
+
+    /// 重启后继续：若状态为 wait_reboot 且 WSL 已就绪，自动完成剩余初始化
+    pub async fn resume_bootstrap(&self, app: &AppHandle) -> Result<bool, String> {
+        if Self::read_bootstrap_stage().as_deref() != Some("wait_reboot") {
+            return Ok(false);
+        }
+        if !Self::detect_wsl_ready().await {
+            return Ok(false);
+        }
+        let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "检测到重启完成，正在继续完成沙箱导入与配置...", "percent": 20 }));
+        self.finish_initialize(app).await?;
+        Self::clear_bootstrap_stage();
+        Ok(true)
+    }
+
+    /// 导入 + 加固 + 初始化 + 校验（auto_initialize 与 resume_bootstrap 共用）
+    pub async fn finish_initialize(&self, app: &AppHandle) -> Result<(), String> {
         // 2. 准备目录
         let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 2, "text": "正在准备本地沙箱存储目录...", "percent": 25 }));
         let base_dir = directories::ProjectDirs::from("com", "openminis", "OpenMinis")
@@ -194,10 +326,10 @@ impl SandboxManager {
 
         let tar_path = download_dir.join("alpine-minirootfs-3.20.2-x86_64.tar.gz");
 
-        // 3. 下载 Alpine Linux Minirootfs (国内多节点加速)
+        // 3. 下载 Alpine Linux Minirootfs（国内多节点加速）
         if !tar_path.exists() || std::fs::metadata(&tar_path).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
-            let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 3, "text": "正在下载 Alpine Linux 精简沙箱镜像 (约 3.8MB，已启用国内镜像加速)...", "percent": 45 }));
-            
+            let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 3, "text": "正在下载 Alpine Linux 精简沙箱镜像（约 3.8MB，已启用国内镜像加速）...", "percent": 45 }));
+
             let mirror_urls = [
                 "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.2-x86_64.tar.gz",
                 "https://mirrors.aliyun.com/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.2-x86_64.tar.gz",
@@ -238,10 +370,10 @@ impl SandboxManager {
             }
         }
 
-        // 4. 导入 WSL 实例 (清理残留目录)
+        // 4. 导入 WSL 实例（清理残留目录）
         if !self.check_sandbox_ready().await {
             let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 4, "text": "正在导入沙箱实例到 WSL2...", "percent": 65 }));
-            
+
             let _ = std::fs::remove_dir_all(&sandbox_dir);
             let _ = std::fs::create_dir_all(&sandbox_dir);
 
@@ -254,9 +386,12 @@ impl SandboxManager {
                 "--version",
                 "2",
             ]);
-            let import_res = import_cmd.output().await.map_err(|e| format!("无法执行 wsl --import: {}", e))?;
+            let import_res = import_cmd
+                .output()
+                .await
+                .map_err(|e| format!("无法执行 wsl --import: {}", e))?;
             if !import_res.status.success() {
-                // 尝试兼容模式 (不带 --version 2)
+                // 兼容模式：不带 --version 2
                 let err = String::from_utf8_lossy(&import_res.stderr).to_string();
                 let mut fallback_cmd = Self::silent_command("wsl");
                 fallback_cmd.args([
@@ -265,10 +400,15 @@ impl SandboxManager {
                     &sandbox_dir.to_string_lossy(),
                     &tar_path.to_string_lossy(),
                 ]);
-                let fb_res = fallback_cmd.output().await.map_err(|e| format!("重试导入失败: {}", e))?;
+                let fb_res = fallback_cmd
+                    .output()
+                    .await
+                    .map_err(|e| format!("重试导入失败: {}", e))?;
                 if !fb_res.status.success() {
                     let fb_err = String::from_utf8_lossy(&fb_res.stderr);
-                    let final_err = format!("WSL 导入失败:\n{}\n{}", err.trim(), fb_err.trim());
+                    let final_err = format!("WSL 导入失败:
+{}
+{}", err.trim(), fb_err.trim());
                     let _ = app.emit("sandbox-init-error", &final_err);
                     return Err(final_err);
                 }
@@ -277,18 +417,31 @@ impl SandboxManager {
 
         // 5. 注入安全隔离规则
         let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 5, "text": "正在注入零信任宿主磁盘隔离规则...", "percent": 80 }));
-        let wsl_conf = "[automount]\nenabled = false\nmountFsTab = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n\n[network]\ngenerateResolvConf = true\n";
+        let wsl_conf = "[automount]
+enabled = false
+mountFsTab = false
+
+[interop]
+enabled = false
+appendWindowsPath = false
+
+[network]
+generateResolvConf = true
+";
         let b64_conf = base64_encode(wsl_conf.as_bytes());
         let inject_cmd = format!("echo '{}' | base64 -d > /etc/wsl.conf", b64_conf);
         let _ = self.execute_raw_shell(&inject_cmd, 15).await;
 
         // 6. 配置沙箱内部工作目录与基础工具
-        let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 6, "text": "正在安装 Python 与核心工具箱 (约需 10-20 秒)...", "percent": 90 }));
+        let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 6, "text": "正在安装 Python 与核心工具箱（约需 10-20 秒）...", "percent": 90 }));
         let setup_cmd = r#"
 mkdir -p /var/minis/workspace /var/minis/attachments /var/minis/shared /var/minis/offloads /var/minis/memory
 if ! id minis >/dev/null 2>&1; then adduser -D -h /var/minis -s /bin/sh minis; fi
 chown -R minis:minis /var/minis/workspace /var/minis/attachments /var/minis/offloads /var/minis/memory /var/minis/shared 2>/dev/null || true
-printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > /etc/resolv.conf
+printf "nameserver 223.5.5.5
+nameserver 119.29.29.29
+nameserver 8.8.8.8
+" > /etc/resolv.conf
 sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories 2>/dev/null || true
 apk update
 apk add --no-cache curl ca-certificates busybox python3 py3-pip bash jq openssh-client sshpass
@@ -542,6 +695,72 @@ finally:
             Ok(())
         } else {
             Err(format!("写入沙箱文件失败: {}", String::from_utf8_lossy(&out.stderr)))
+        }
+    }
+
+    /// Stream a Windows host file into the sandbox without loading it into memory.
+    /// This is the desktop counterpart of the official mobile attachment copy path.
+    pub async fn write_sandbox_file_from_host(
+        &self,
+        source: &std::path::Path,
+        path: &str,
+    ) -> Result<(), String> {
+        validate_sandbox_path(path)?;
+        let metadata = std::fs::metadata(source)
+            .map_err(|error| format!("读取宿主文件元数据失败: {}", error))?;
+        if !metadata.is_file() {
+            return Err("只能导入普通文件".to_string());
+        }
+
+        let safe_path = path.replace('\'', "'\\''");
+        let sh_cmd = format!(
+            "mkdir -p \"$(dirname '{}')\" && dp=$(readlink -f -- \"$(dirname '{}')\"); case \"$dp\" in /var/minis|/var/minis/*) ;; *) echo '__SYMLINK_ESCAPE__' >&2; exit 99 ;; esac; if [ -e '{}' ] || [ -L '{}' ]; then rp=$(readlink -f -- '{}'); case \"$rp\" in /var/minis|/var/minis/*) ;; *) echo '__SYMLINK_ESCAPE__' >&2; exit 99 ;; esac; fi; cat > '{}'",
+            safe_path, safe_path, safe_path, safe_path, safe_path, safe_path
+        );
+
+        let mut cmd = Self::silent_command("wsl");
+        cmd.args([
+            "-d", &self.distro_name,
+            "-u", SANDBOX_AGENT_USER,
+            "--exec", "/bin/sh", "-c", &sh_cmd,
+        ]);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let source = source.to_path_buf();
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| format!("启动文件导入管道失败: {}", error))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| "无法打开文件导入管道".to_string())?;
+        let transfer = async move {
+            use tokio::io::{AsyncWriteExt, copy};
+            let mut input = tokio::fs::File::open(&source)
+                .await
+                .map_err(|error| format!("打开宿主文件失败: {}", error))?;
+            copy(&mut input, &mut stdin)
+                .await
+                .map_err(|error| format!("向沙箱传输文件失败: {}", error))?;
+            stdin.shutdown()
+                .await
+                .map_err(|error| format!("关闭文件导入管道失败: {}", error))?;
+            child
+                .wait_with_output()
+                .await
+                .map_err(|error| format!("等待文件导入完成失败: {}", error))
+        };
+
+        let output = timeout(Duration::from_secs(600), transfer)
+            .await
+            .map_err(|_| "文件导入超时（超过 10 分钟）".to_string())??;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "写入沙箱文件失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
         }
     }
 

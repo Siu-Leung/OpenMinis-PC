@@ -73,14 +73,130 @@ async fn auto_initialize_sandbox(app: AppHandle, state: State<'_, AppState>) -> 
     state.sandbox.auto_initialize(&app).await
 }
 
+/// 重启后继续：完成 WSL 启用后遗留的沙箱导入与加固（应用启动时调用）
+#[tauri::command]
+async fn resume_bootstrap_sandbox(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    state.sandbox.resume_bootstrap(&app).await
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalFileImportResult {
     pub id: String,
     pub name: String,
-    pub is_media: bool,
+    pub stored_name: String,
+    pub sandbox_path: String,
+    pub minis_url: String,
+    pub mime_type: String,
+    pub kind: String,
+    pub size_bytes: u64,
     pub size_str: String,
-    pub data_url: String,
+    pub preview_data_url: Option<String>,
+    pub status: String,
+}
+
+const MAX_NATIVE_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_WEB_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;
+
+fn classify_attachment(name: &str) -> (&'static str, &'static str) {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "bmp" => ("image", "image/bmp"),
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "mov" => ("video", "video/quicktime"),
+        "webm" => ("video", "video/webm"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "m4a" => ("audio", "audio/mp4"),
+        "ogg" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "zip" => ("archive", "application/zip"),
+        "7z" => ("archive", "application/x-7z-compressed"),
+        "rar" => ("archive", "application/vnd.rar"),
+        "tar" => ("archive", "application/x-tar"),
+        "gz" | "tgz" => ("archive", "application/gzip"),
+        "bz2" => ("archive", "application/x-bzip2"),
+        "xz" => ("archive", "application/x-xz"),
+        "pdf" => ("document", "application/pdf"),
+        "doc" => ("document", "application/msword"),
+        "docx" => ("document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => ("document", "application/vnd.ms-excel"),
+        "xlsx" => ("document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => ("document", "application/vnd.ms-powerpoint"),
+        "pptx" => ("document", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "txt" | "md" | "markdown" | "log" | "csv" | "json" | "xml" | "yaml" | "yml" |
+        "toml" | "ini" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "java" | "kt" |
+        "swift" | "c" | "cc" | "cpp" | "h" | "hpp" | "go" | "sh" | "sql" | "html" | "css" =>
+            ("document", "text/plain"),
+        _ => ("binary", "application/octet-stream"),
+    }
+}
+
+fn stored_attachment_name(original_name: &str) -> String {
+    let path = std::path::Path::new(original_name);
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("file");
+    let mut safe_stem: String = stem
+        .chars()
+        .map(|character| if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') { character } else { '_' })
+        .take(80)
+        .collect();
+    if safe_stem.trim_matches('_').is_empty() {
+        safe_stem = "file".to_string();
+    }
+    let extension: String = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let prefix = uuid::Uuid::new_v4().to_string();
+    if extension.is_empty() {
+        format!("{}_{}", &prefix[..8], safe_stem)
+    } else {
+        format!("{}_{}.{}", &prefix[..8], safe_stem, extension)
+    }
+}
+
+fn display_file_size(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    } else if size >= 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{} B", size)
+    }
+}
+
+fn attachment_result(name: String, stored_name: String, size: u64, preview_data_url: Option<String>) -> LocalFileImportResult {
+    let (kind, mime_type) = classify_attachment(&name);
+    LocalFileImportResult {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        sandbox_path: format!("/var/minis/attachments/uploads/{}", stored_name),
+        minis_url: format!("minis://attachments/uploads/{}", stored_name),
+        stored_name,
+        mime_type: mime_type.to_string(),
+        kind: kind.to_string(),
+        size_bytes: size,
+        size_str: display_file_size(size),
+        preview_data_url,
+        status: "ready".to_string(),
+    }
 }
 
 #[tauri::command]
@@ -92,7 +208,7 @@ async fn import_local_files_by_path(
 
     for path_str in paths {
         let p = std::path::Path::new(&path_str);
-        if !p.exists() {
+        if !p.is_file() {
             continue;
         }
 
@@ -101,53 +217,30 @@ async fn import_local_files_by_path(
             .to_string_lossy()
             .to_string();
 
-        let ext = p.extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-
-        let is_media = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg");
-
-        let bytes = std::fs::read(p)
-            .map_err(|e| format!("读取文件 {} 失败: {}", file_name, e))?;
-
-        let size = bytes.len();
-        let size_str = if size > 1024 * 1024 {
-            format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-        } else {
-            format!("{} KB", (size + 1023) / 1024)
-        };
-
-        let data_url = if is_media {
-            let mime = match ext.as_str() {
-                "jpg" | "jpeg" => "image/jpeg",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                "svg" => "image/svg+xml",
-                _ => "image/png",
-            };
-            format!("data:{};base64,{}", mime, sandbox::base64_encode(&bytes))
-        } else {
-            String::new()
-        };
-
-        let clean_name = file_name.replace(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_', "_");
-        let target_dir = if is_media { "/var/minis/attachments" } else { "/var/minis/workspace" };
-        let target_path = format!("{}/{}", target_dir, clean_name);
-        let _ = state.sandbox.write_sandbox_bytes(&target_path, &bytes, false).await;
-
+        let size = std::fs::metadata(p)
+            .map_err(|error| format!("读取文件元数据 {} 失败: {}", file_name, error))?
+            .len();
+        if size > MAX_NATIVE_ATTACHMENT_BYTES {
+            return Err(format!("文件 {} 超过 2 GB 导入上限", file_name));
+        }
+        let stored_name = stored_attachment_name(&file_name);
+        let target_path = format!("/var/minis/attachments/uploads/{}", stored_name);
+        state.sandbox.write_sandbox_file_from_host(p, &target_path).await?;
         let minis_home = sandbox::SandboxManager::get_minis_home();
-        let host_target = if is_media { minis_home.join("attachments") } else { minis_home.join("workspace") };
-        let _ = std::fs::create_dir_all(&host_target);
-        let _ = std::fs::write(host_target.join(&clean_name), &bytes);
+        let host_target = minis_home.join("attachments").join("uploads");
+        std::fs::create_dir_all(&host_target)
+            .map_err(|error| format!("创建附件缓存失败: {}", error))?;
+        std::fs::copy(p, host_target.join(&stored_name))
+            .map_err(|error| format!("缓存附件 {} 失败: {}", file_name, error))?;
 
-        results.push(LocalFileImportResult {
-            id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
-            name: file_name,
-            is_media,
-            size_str,
-            data_url,
-        });
+        let (kind, mime_type) = classify_attachment(&file_name);
+        let preview_data_url = if kind == "image" && size <= MAX_IMAGE_PREVIEW_BYTES {
+            let bytes = std::fs::read(p).map_err(|error| format!("读取图片预览失败: {}", error))?;
+            Some(format!("data:{};base64,{}", mime_type, sandbox::base64_encode(&bytes)))
+        } else {
+            None
+        };
+        results.push(attachment_result(file_name, stored_name, size, preview_data_url));
     }
 
     Ok(results)
@@ -158,11 +251,7 @@ async fn upload_chat_attachment(
     state: State<'_, AppState>,
     name: String,
     base64_data: String,
-    is_media: bool,
-) -> Result<String, String> {
-    let clean_name = name.replace(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_', "_");
-    let target_dir = if is_media { "/var/minis/attachments" } else { "/var/minis/workspace" };
-    let target_path = format!("{}/{}", target_dir, clean_name);
+) -> Result<LocalFileImportResult, String> {
     let raw_b64 = if let Some(idx) = base64_data.find(',') {
         &base64_data[idx + 1..]
     } else {
@@ -171,16 +260,62 @@ async fn upload_chat_attachment(
 
     let b64_clean = raw_b64.replace(['\r', '\n', ' '], "");
     let bytes = sandbox::base64_decode(&b64_clean).map_err(|e| format!("Base64 解码失败: {}", e))?;
+    if bytes.len() > MAX_WEB_ATTACHMENT_BYTES {
+        return Err("浏览器附件超过 100 MB；请使用拖拽或系统文件选择器导入大文件".to_string());
+    }
+
+    let stored_name = stored_attachment_name(&name);
+    let target_path = format!("/var/minis/attachments/uploads/{}", stored_name);
 
     let minis_home = sandbox::SandboxManager::get_minis_home();
-    let host_target = if is_media { minis_home.join("attachments") } else { minis_home.join("workspace") };
-    let _ = std::fs::create_dir_all(&host_target);
-    let _ = std::fs::write(host_target.join(&clean_name), &bytes);
+    let host_target = minis_home.join("attachments").join("uploads");
+    std::fs::create_dir_all(&host_target).map_err(|error| format!("创建附件缓存失败: {}", error))?;
+    std::fs::write(host_target.join(&stored_name), &bytes)
+        .map_err(|error| format!("缓存附件失败: {}", error))?;
 
     state.sandbox.write_sandbox_bytes(&target_path, &bytes, false).await?;
+    let (kind, mime_type) = classify_attachment(&name);
+    let preview_data_url = (kind == "image")
+        .then(|| format!("data:{};base64,{}", mime_type, sandbox::base64_encode(&bytes)));
+    Ok(attachment_result(name, stored_name, bytes.len() as u64, preview_data_url))
+}
 
-    let minis_url = format!("minis://{}/{}", if is_media { "attachments" } else { "workspace" }, clean_name);
-    Ok(minis_url)
+#[cfg(test)]
+mod attachment_import_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_documents_archives_and_images() {
+        assert_eq!(classify_attachment("report.docx").0, "document");
+        assert_eq!(classify_attachment("bundle.7z").0, "archive");
+        assert_eq!(classify_attachment("photo.PNG").0, "image");
+        assert_eq!(classify_attachment("program.exe").0, "binary");
+    }
+
+    #[test]
+    fn storage_name_is_ascii_unique_and_keeps_extension() {
+        let first = stored_attachment_name("测试 report final.PDF");
+        let second = stored_attachment_name("测试 report final.PDF");
+        assert_ne!(first, second);
+        assert!(first.is_ascii());
+        assert!(first.ends_with(".pdf"));
+        assert!(!first.contains(' '));
+    }
+}
+
+#[tauri::command]
+async fn browser_runtime_snapshot(
+    state: State<'_, AppState>,
+) -> Result<browser::BrowserRuntimeSnapshot, String> {
+    Ok(state.browser.runtime_snapshot().await)
+}
+
+#[tauri::command]
+async fn browser_takeover(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<browser::BrowserRuntimeSnapshot, String> {
+    state.browser.open_takeover_window(url).await
 }
 
 #[tauri::command]
@@ -214,8 +349,13 @@ async fn run_agent_turn(
 }
 
 #[tauri::command]
-fn abort_agent_turn(state: State<'_, AppState>) -> Result<(), String> {
-    state.agent.abort();
+fn abort_agent_turn(state: State<'_, AppState>, stream_id: Option<String>) -> Result<(), String> {
+    match stream_id {
+        // 精确中断某一轮流；未匹配到则不误伤其它正在运行的轮次。
+        Some(stream_id) if !stream_id.trim().is_empty() => state.agent.abort_stream(&stream_id),
+        // 兼容旧调用：仅在无法识别 stream_id 时回退为全局中断。
+        _ => state.agent.abort(),
+    }
     Ok(())
 }
 
@@ -1086,6 +1226,7 @@ fn main() {
             // 沙箱与 Agent
             check_sandbox_status,
             auto_initialize_sandbox,
+            resume_bootstrap_sandbox,
             upload_chat_attachment,
             import_local_files_by_path,
             execute_sandbox_shell,
@@ -1127,6 +1268,8 @@ fn main() {
             pick_folder,
             get_default_minis_dir,
             read_image_data_url,
+            browser_runtime_snapshot,
+            browser_takeover,
             // Native Offloads
             send_native_notification,
             get_system_info,

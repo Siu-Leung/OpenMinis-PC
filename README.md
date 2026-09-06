@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6.svg?logo=windows&logoColor=white)](#-下载与快速开始)
-[![Release](https://img.shields.io/badge/Release-v1.13.0.35-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.35)
+[![Release](https://img.shields.io/badge/Release-v1.13.0.36-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.36)
 [![Build Status](https://img.shields.io/badge/CI-GitHub%20Actions%20Passed-success.svg?logo=githubactions&logoColor=white)](https://github.com/Siu-Leung/OpenMinis-PC/actions)
 
 > **⚠️ 特别声明 / Disclaimer**  
@@ -77,21 +77,30 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 所有安装包均通过 GitHub Actions 自动化流水线安全构建：
 
-👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.35)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.35)**
+👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.36)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.36)**
 
 | 安装包文件 | 大小 | 说明 | 快速直链 |
 | :--- | :---: | :--- | :--- |
-| **`OpenMinis_1.13.0.35_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.35/OpenMinis_1.13.0.35_x64-setup.exe) |
-| **`OpenMinis_1.13.0.35_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.35/OpenMinis_1.13.0.35_x64_en-US.msi) |
-| **`openminis-windows-v1.13.0.35.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.35/openminis-windows-v1.13.0.35.exe) |
+| **`OpenMinis_1.13.0.36_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.36/OpenMinis_1.13.0.36_x64-setup.exe) |
+| **`OpenMinis_1.13.0.36_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.36/OpenMinis_1.13.0.36_x64_en-US.msi) |
+| **`openminis-windows-v1.13.0.36.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.36/openminis-windows-v1.13.0.36.exe) |
 
 ### 2. 沙箱初始化 (仅首次使用)
 
-- **方式 A（全自动，推荐）**：打开软件后，若顶部出现未配置提示，直接点击 **【一键全自动配置沙箱】**，软件会在后台自动拉取镜像并完成导入（约 20 秒）。
-- **方式 B（手工配置）**：确保已启用 WSL2，在 Windows PowerShell 中执行：
+- **方式 A（普通用户，推荐）**：打开 OpenMinis，若顶部状态显示 `Sandbox Not Ready`，点击该状态进入 **RootFS / 沙箱设置**，点击 **【一键全自动配置沙箱】**。
+  - 若系统尚未启用 WSL2：应用会弹出 UAC 请求启用 **WSL2 + 虚拟机平台**；同意后**必须重启电脑**。
+  - 重启后再次打开 OpenMinis，应用会**自动继续**完成 Alpine 镜像导入、隔离加固与工具安装（约 20 秒），无需再次操作。
+- **方式 B（WSL 未启用，手工方式）**：以**管理员**身份打开 PowerShell 执行：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File src/windows/scripts/init_wsl_sandbox.ps1
+  wsl --install --no-distribution
   ```
+  **重启电脑**，然后打开 OpenMinis 点击【一键全自动配置沙箱】完成导入。
+- **方式 C（开发者，已克隆仓库）**：在仓库根目录执行（需先确保已启用 WSL2，见方式 B）：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\src\windows\scripts\init_wsl_sandbox.ps1
+  ```
+
+> 说明：从 Releases 安装的 EXE / MSI / 便携版**不包含仓库源码**，因此方式 C 的 `src\windows\scripts\...` 路径仅对克隆仓库的开发者有效。
 
 ---
 
@@ -110,7 +119,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 ## 开发与版本
 
-- 当前版本：`v1.13.0.35`（OpenMinis Windows 体验版）
+- 当前版本：`v1.13.0.36`（OpenMinis Windows 体验版）
 - [开发规则](DEVELOPMENT_RULES.md)
 - [版本开发日志](docs/devlogs/README.md)
 - [可靠进化报告](docs/OPENMINIS_PC_EVOLUTION_REPORT.md)

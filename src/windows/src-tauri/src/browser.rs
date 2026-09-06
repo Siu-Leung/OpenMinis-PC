@@ -52,6 +52,16 @@ pub struct BrowserEngine {
     state: tokio::sync::Mutex<CdpState>,
 }
 
+/// 浏览器运行状态快照（供前端接管同一会话/标签页，避免 iframe 重开网址）。
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserRuntimeSnapshot {
+    pub running: bool,
+    pub port: Option<u16>,
+    pub active_tab_id: Option<String>,
+    pub url: Option<String>,
+    pub profile_dir: Option<String>,
+}
+
 /// 进程内单调递增的端口计数器，避免重启后端口碰撞。
 static NEXT_PORT: AtomicU16 = AtomicU16::new(9333);
 
@@ -87,6 +97,56 @@ impl BrowserEngine {
             .find(|p| std::path::Path::new(p).exists())
             .copied()
             .unwrap_or(paths[0])
+    }
+
+    /// 当前浏览器运行状态（对齐官方 BrowserTabPool：Agent 与用户共享同一浏览器状态）。
+    pub async fn runtime_snapshot(&self) -> BrowserRuntimeSnapshot {
+        let st = self.state.lock().await;
+        let running = st.child.is_some() && st.port != 0;
+        let url = if running {
+            match reqwest::get(format!("http://127.0.0.1:{}/json/list", st.port)).await {
+                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                    Ok(tabs) => tabs
+                        .as_array()
+                        .and_then(|items| items.iter().find(|tab| {
+                            st.active_tab_id
+                                .as_deref()
+                                .map(|id| tab.get("id").and_then(serde_json::Value::as_str) == Some(id))
+                                .unwrap_or(false)
+                        }))
+                        .and_then(|tab| tab.get("url").and_then(serde_json::Value::as_str))
+                        .map(|value| value.to_string()),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        BrowserRuntimeSnapshot {
+            running,
+            port: if running { Some(st.port) } else { None },
+            active_tab_id: st.active_tab_id.clone(),
+            url,
+            profile_dir: Some(Self::browser_profile_dir().to_string_lossy().to_string()),
+        }
+    }
+
+    /// 打开可见接管窗口，连接到 Agent 正在使用的同一 Edge profile（共享 Cookie / 登录态 / DOM）。
+    pub async fn open_takeover_window(&self, url: String) -> Result<BrowserRuntimeSnapshot, String> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err("仅支持接管 http/https 页面".to_string());
+        }
+        let port = self.ensure_started().await?;
+        let (tab_id, ws_url) = self.open_tab(port, &url).await?;
+        {
+            let mut st = self.state.lock().await;
+            st.active_tab_id = Some(tab_id);
+        }
+        let _ = self
+            .cdp_command(&ws_url, "Page.navigate", serde_json::json!({ "url": url }))
+            .await;
+        Ok(self.runtime_snapshot().await)
     }
 
     /// 选择一个空闲端口。

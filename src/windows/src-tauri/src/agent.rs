@@ -70,6 +70,10 @@ pub struct ChatMessage {
     pub images: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<Value>>,
+    /// 结构化内容块 (对齐官方 AssistantBlock)：text / thinking / tool_use 按到达顺序保留。
+    /// 为空表示旧会话数据，前端回退到 content / thinking 字段渲染。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +105,9 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamEvent {
     pub stream_id: String,
+    /// 该事件所属会话。前端据此把事件路由到对应会话的运行态，
+    /// 避免切换会话后旧流写入当前显示会话（对齐官方移动端按会话跟踪模型）。
+    pub session_id: Option<String>,
     pub event_type: String, // "status" | "thinking" | "token" | "tool_start" | "tool_end" | "fallback" | "error" | "stopped"
     pub content: String,
 }
@@ -115,6 +122,10 @@ pub struct AgentEngine {
     pub http_client: reqwest::Client,
     pub execution_lock: Arc<tokio::sync::Mutex<()>>,
     pub abort_flag: Arc<AtomicBool>,
+    /// Per-turn cancellation flags. Keyed by stream_id so stopping one turn
+    /// cannot stop another session's running turn (official mobile model:
+    /// running sessions are independent from the visible session).
+    pub stream_aborts: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl AgentEngine {
@@ -140,12 +151,35 @@ impl AgentEngine {
             http_client,
             execution_lock: Arc::new(tokio::sync::Mutex::new(())),
             abort_flag: Arc::new(AtomicBool::new(false)),
+            stream_aborts: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
-    /// 中断当前正在生成的 Agent 会话
+    /// 中断当前正在生成的 Agent 会话 (兼容旧调用)
     pub fn abort(&self) {
         self.abort_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// 精确中断指定 stream_id 的生成轮次
+    pub fn abort_stream(&self, stream_id: &str) {
+        if stream_id.trim().is_empty() {
+            return;
+        }
+        if let Ok(aborts) = self.stream_aborts.try_lock() {
+            if let Some(flag) = aborts.get(stream_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn is_stream_aborted(&self, flag: &AtomicBool) -> bool {
+        flag.load(Ordering::SeqCst)
+    }
+
+    /// 清理本轮取消标志，避免长期运行导致映射增长。
+    async fn clear_stream_abort(&self, stream_id: &str) {
+        let mut aborts = self.stream_aborts.lock().await;
+        aborts.remove(stream_id);
     }
 
     /// 动态组装包含人设 (SOUL.md)、全局记忆 (GLOBAL.md)、近 3 天日志与技能清单的完整 System Prompt
@@ -192,6 +226,12 @@ impl AgentEngine {
     ) -> Result<Vec<ChatMessage>, String> {
         let _guard = self.execution_lock.lock().await;
         self.abort_flag.store(false, Ordering::SeqCst);
+        // 为本轮注册独立取消标志：停止只作用于该 stream_id，不影响其它运行中的会话。
+        let stream_abort = Arc::new(AtomicBool::new(false));
+        {
+            let mut aborts = self.stream_aborts.lock().await;
+            aborts.insert(stream_id.to_string(), stream_abort.clone());
+        }
 
         // 0. 沙箱隔离门禁：已安装但漂移时 fail closed，阻断攻击链执行
         if let Err(reason) = self.dispatcher.sandbox.ensure_sandbox_isolated().await {
@@ -199,10 +239,12 @@ impl AgentEngine {
                 "agent-stream",
                 StreamEvent {
                     stream_id: stream_id.to_string(),
+                    session_id: config.session_id.clone(),
                     event_type: "error".to_string(),
                     content: reason.clone(),
                 },
             );
+            self.clear_stream_abort(stream_id).await;
             return Err(reason);
         }
 
@@ -220,6 +262,7 @@ impl AgentEngine {
                 tool_call_id: None,
                 images: None,
                 files: None,
+            blocks: None,
             });
         } else {
             history[0].content = full_sp;
@@ -263,11 +306,14 @@ impl AgentEngine {
         let max_total_tool_calls = 20usize;
         let mut total_tool_calls = 0usize;
         let mut produced_tool_result = false;
+        // 当前轮次累积的结构化块 (text / thinking / tool_use)，按到达顺序写入消息。
+        let mut turn_blocks: Vec<Value> = Vec::new();
 
         for _ in 0..10 {
-            if self.abort_flag.load(Ordering::SeqCst) {
+            if self.abort_flag.load(Ordering::SeqCst) || self.is_stream_aborted(&stream_abort) {
                 let _ = app.emit("agent-stream", StreamEvent {
                     stream_id: stream_id.to_string(),
+                    session_id: config.session_id.clone(),
                     event_type: "stopped".to_string(),
                     content: "用户已手动停止生成。".to_string(),
                 });
@@ -292,6 +338,7 @@ impl AgentEngine {
                     append_log(&format!("[Agent] 主模型故障，回退至: {}", try_model));
                     let _ = app.emit("agent-stream", StreamEvent {
                         stream_id: stream_id.to_string(),
+                        session_id: config.session_id.clone(),
                         event_type: "fallback".to_string(),
                         content: format!("⚠️ 主模型遇到故障，已自动平滑回退至组内模型: {}", try_model),
                     });
@@ -344,6 +391,7 @@ impl AgentEngine {
 
                 let _ = app.emit("agent-stream", StreamEvent {
                     stream_id: stream_id.to_string(),
+                    session_id: config.session_id.clone(),
                     event_type: "status".to_string(),
                     content: "connecting".to_string(),
                 });
@@ -385,6 +433,7 @@ impl AgentEngine {
                     if self.abort_flag.load(Ordering::SeqCst) {
                         let _ = app.emit("agent-stream", StreamEvent {
                             stream_id: stream_id.to_string(),
+                            session_id: config.session_id.clone(),
                             event_type: "stopped".to_string(),
                             content: "已中止当前生成".to_string(),
                         });
@@ -447,17 +496,33 @@ impl AgentEngine {
                                             .or_else(|| delta.get("thinking"))
                                             .and_then(|v| v.as_str())
                                         {
+                // 思考增量：先补发一个 thinking 块开始事件，便于前端结构化渲染。
                                             if !is_in_thinking_phase {
                                                 is_in_thinking_phase = true;
                                                 let _ = app.emit("agent-stream", StreamEvent {
                                                     stream_id: stream_id.to_string(),
+                                                    session_id: config.session_id.clone(),
                                                     event_type: "status".to_string(),
                                                     content: "thinking".to_string(),
                                                 });
+                                                turn_blocks.push(json!({
+                                                    "kind": "thinking",
+                                                    "content": "",
+                                                    "streaming": true,
+                                                }));
                                             }
                                             assistant_thinking.push_str(reasoning_chunk);
+                                            // 追加到当前 thinking 块，保留多段思考与顺序。
+                                            if let Some(last) = turn_blocks.last_mut() {
+                                                if last.get("kind").and_then(Value::as_str) == Some("thinking") {
+                                                    if let Some(content) = last.get_mut("content").and_then(Value::as_str_mut) {
+                                                        content.push_str(reasoning_chunk);
+                                                    }
+                                                }
+                                            }
                                             let _ = app.emit("agent-stream", StreamEvent {
                                                 stream_id: stream_id.to_string(),
+                                                session_id: config.session_id.clone(),
                                                 event_type: "thinking".to_string(),
                                                 content: reasoning_chunk.to_string(),
                                             });
@@ -468,6 +533,7 @@ impl AgentEngine {
                                                 is_in_thinking_phase = false;
                                                 let _ = app.emit("agent-stream", StreamEvent {
                                                     stream_id: stream_id.to_string(),
+                                                    session_id: config.session_id.clone(),
                                                     event_type: "status".to_string(),
                                                     content: "answering".to_string(),
                                                 });
@@ -475,6 +541,7 @@ impl AgentEngine {
                                             assistant_content.push_str(chunk_text);
                                             let _ = app.emit("agent-stream", StreamEvent {
                                                 stream_id: stream_id.to_string(),
+                                                session_id: config.session_id.clone(),
                                                 event_type: "token".to_string(),
                                                 content: chunk_text.to_string(),
                                             });
@@ -515,7 +582,7 @@ impl AgentEngine {
                 }
             }
 
-            if self.abort_flag.load(Ordering::SeqCst) {
+            if self.abort_flag.load(Ordering::SeqCst) || self.is_stream_aborted(&stream_abort) {
                 history.push(ChatMessage {
                     role: "assistant".to_string(),
                     content: assistant_content,
@@ -525,7 +592,9 @@ impl AgentEngine {
                     tool_call_id: None,
                     images: None,
                     files: None,
+                blocks: None,
                 });
+                self.clear_stream_abort(stream_id).await;
                 return Ok(history);
             }
 
@@ -534,6 +603,7 @@ impl AgentEngine {
                 append_log(&format!("[Agent] 模型调用失败: {}", err_msg));
                 let _ = app.emit("agent-stream", StreamEvent {
                     stream_id: stream_id.to_string(),
+                    session_id: config.session_id.clone(),
                     event_type: "error".to_string(),
                     content: err_msg.clone(),
                 });
@@ -547,9 +617,12 @@ impl AgentEngine {
                         tool_call_id: None,
                         images: None,
                         files: None,
+                    blocks: None,
                     });
+                    self.clear_stream_abort(stream_id).await;
                     return Ok(history);
                 }
+                self.clear_stream_abort(stream_id).await;
                 return Err(err_msg);
             }
 
@@ -592,6 +665,38 @@ impl AgentEngine {
                 Some(Value::Array(final_tool_calls))
             };
 
+            // 优先使用本轮累积的结构化块；缺失时回退到单一 thinking 字段。
+            let mut final_blocks: Vec<Value> = std::mem::take(&mut turn_blocks);
+            if final_blocks.is_empty() {
+                if !assistant_thinking.is_empty() {
+                    final_blocks.push(json!({
+                        "kind": "thinking",
+                        "content": assistant_thinking,
+                        "duration": thinking_duration.unwrap_or(0.0),
+                    }));
+                }
+                if !assistant_content.trim().is_empty() {
+                    final_blocks.push(json!({
+                        "kind": "text",
+                        "content": assistant_content,
+                    }));
+                }
+            } else {
+                // 收尾：去掉流式标记，并把未进入块的正文追加到末尾。
+                for block in final_blocks.iter_mut() {
+                    if let Some(obj) = block.as_object_mut() {
+                        obj.remove("streaming");
+                    }
+                }
+                let has_text = final_blocks.iter().any(|b| b.get("kind").and_then(Value::as_str) == Some("text"));
+                if !has_text && !assistant_content.trim().is_empty() {
+                    final_blocks.push(json!({
+                        "kind": "text",
+                        "content": assistant_content,
+                    }));
+                }
+            }
+
             history.push(ChatMessage {
                 role: "assistant".to_string(),
                 content: assistant_content,
@@ -601,6 +706,7 @@ impl AgentEngine {
                 tool_call_id: None,
                 images: None,
                 files: None,
+            blocks: if final_blocks.is_empty() { None } else { Some(final_blocks) },
             });
 
             if tool_calls_val.is_none() {
@@ -610,7 +716,8 @@ impl AgentEngine {
             // 执行工具调用
             if let Some(calls) = tool_calls_val.and_then(|v| v.as_array().cloned()) {
                 for call in calls {
-                    if self.abort_flag.load(Ordering::SeqCst) {
+                    if self.abort_flag.load(Ordering::SeqCst)
+                        || self.is_stream_aborted(&stream_abort) {
                         break;
                     }
 
@@ -623,6 +730,7 @@ impl AgentEngine {
                         let limit_err = "已达工具调用安全上限 (20次)，已自动终止。".to_string();
                         let _ = app.emit("agent-stream", StreamEvent {
                             stream_id: stream_id.to_string(),
+                            session_id: config.session_id.clone(),
                             event_type: "error".to_string(),
                             content: limit_err.clone(),
                         });
@@ -635,7 +743,9 @@ impl AgentEngine {
                             tool_call_id: Some(call_id),
                             images: None,
                             files: None,
+                        blocks: None,
                         });
+                        self.clear_stream_abort(stream_id).await;
                         return Ok(history);
                     }
 
@@ -651,6 +761,7 @@ impl AgentEngine {
                         let loop_err = "警告: 检测到同名参数工具死循环 (Tool Loop Detected)。已强制终止。".to_string();
                         let _ = app.emit("agent-stream", StreamEvent {
                             stream_id: stream_id.to_string(),
+                            session_id: config.session_id.clone(),
                             event_type: "error".to_string(),
                             content: loop_err.clone(),
                         });
@@ -663,7 +774,9 @@ impl AgentEngine {
                             tool_call_id: Some(call_id),
                             images: None,
                             files: None,
+                        blocks: None,
                         });
+                        self.clear_stream_abort(stream_id).await;
                         return Ok(history);
                     }
 
@@ -675,6 +788,7 @@ impl AgentEngine {
                     // 携带工具参数 JSON, 前端据此驱动 Minis Computer 画中画小电脑 (真实 URL/命令)
                     let _ = app.emit("agent-stream", StreamEvent {
                         stream_id: stream_id.to_string(),
+                        session_id: config.session_id.clone(),
                         event_type: "tool_start".to_string(),
                         content: json!({ "id": call_id, "tool": fn_name, "args": fn_args }).to_string(),
                     });
@@ -685,6 +799,7 @@ impl AgentEngine {
                     if let Some(media_url) = media_url.as_ref() {
                         let _ = app.emit("agent-stream", StreamEvent {
                             stream_id: stream_id.to_string(),
+                            session_id: config.session_id.clone(),
                             event_type: "tool_snapshot".to_string(),
                             content: json!({ "id": call_id, "url": media_url }).to_string(),
                         });
@@ -724,11 +839,21 @@ impl AgentEngine {
                     };
                     let _ = app.emit("agent-stream", StreamEvent {
                         stream_id: stream_id.to_string(),
+                        session_id: config.session_id.clone(),
                         event_type: "tool_end".to_string(),
                         content: json!({ "id": call_id, "tool": fn_name, "output": snippet, "success": !failed }).to_string(),
                     });
 
                     produced_tool_result = true;
+                    // 结构化工具块：恢复历史时按顺序展示“思考 / 工具 / 正文”。
+                    turn_blocks.push(json!({
+                        "kind": "tool_use",
+                        "id": call_id,
+                        "tool": fn_name,
+                        "args": fn_args,
+                        "status": if failed { "failed" } else { "success" },
+                        "output": snippet,
+                    }));
                     history.push(ChatMessage {
                         role: "tool".to_string(),
                         content: result.to_string(),
@@ -738,11 +863,20 @@ impl AgentEngine {
                         tool_call_id: Some(call_id),
                         images: media_url.map(|url| vec![url]),
                         files: None,
+                    blocks: Some(vec![json!({
+                        "kind": "tool_use",
+                        "id": call_id,
+                        "tool": fn_name,
+                        "args": fn_args,
+                        "status": if failed { "failed" } else { "success" },
+                        "output": snippet,
+                    })]),
                     });
                 }
             }
         }
 
+        self.clear_stream_abort(stream_id).await;
         Ok(history)
     }
 
@@ -1021,8 +1155,8 @@ impl AgentEngine {
             let mut obj = serde_json::Map::new();
             obj.insert("role".to_string(), json!(msg.role));
 
-            if msg.role == "user" && msg.images.as_ref().map_or(false, |imgs| !imgs.is_empty()) {
-                let mut parts = Vec::new();
+            if msg.role == "user" {
+                let mut parts: Vec<Value> = Vec::new();
                 if !msg.content.trim().is_empty() {
                     parts.push(json!({
                         "type": "text",
@@ -1049,7 +1183,43 @@ impl AgentEngine {
                         }));
                     }
                 }
-                obj.insert("content".to_string(), Value::Array(parts));
+                if let Some(ref files) = msg.files {
+                    let mut file_lines = Vec::new();
+                    for file in files {
+                        let path = file.get("sandboxPath")
+                            .or_else(|| file.get("sandbox_path"))
+                            .or_else(|| file.get("minisUrl"))
+                            .or_else(|| file.get("minis_url"))
+                            .or_else(|| file.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let name = file.get("name").and_then(Value::as_str).unwrap_or("file");
+                        let kind = file.get("kind").and_then(Value::as_str).unwrap_or("binary");
+                        let size = file.get("sizeStr")
+                            .or_else(|| file.get("size_str"))
+                            .or_else(|| file.get("sizeBytes"))
+                            .or_else(|| file.get("size_bytes"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !path.is_empty() {
+                            file_lines.push(format!("  <file name=\"{}\" kind=\"{}\" size=\"{}\" path=\"{}\" />", name, kind, size, path));
+                        }
+                    }
+                    if !file_lines.is_empty() {
+                        let mut xml = String::from("<user-attached-files>\n");
+                        xml.push_str(&file_lines.join("\n"));
+                        xml.push_str("\n</user-attached-files>");
+                        parts.push(json!({
+                            "type": "text",
+                            "text": xml
+                        }));
+                    }
+                }
+                if !parts.is_empty() {
+                    obj.insert("content".to_string(), Value::Array(parts));
+                } else {
+                    obj.insert("content".to_string(), json!(msg.content));
+                }
             } else {
                 obj.insert("content".to_string(), json!(msg.content));
             }
@@ -1083,6 +1253,7 @@ mod tests {
             tool_call_id: None,
             images: None,
             files: None,
+            blocks: None,
         }
     }
 
