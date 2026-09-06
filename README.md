@@ -31,7 +31,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 | **真实 Linux 沙箱** | 基于 Windows 原生 WSL2 的轻量 Alpine Linux 沙箱，Agent 以非特权用户隔离运行，可 `pip install --user`、运行 Python、生成与处理文件；系统包安装仅限宿主修复流程。 |
 | **模型组自动容灾 (Fallback)** | 对齐原版 `Model Groups` 的主模型与备选队列；主模型遇到限流或请求错误时尝试组内后备模型。 |
 | **深度思考模式 (Thinking)** | 支持常见的 `reasoning_content` 与 `reasoning_effort` 接口，带思考计时、折叠显示和强度设置。 |
-| **Edge Headless 网页工具** | 调用系统 Microsoft Edge Headless 抓取渲染后 DOM、提取正文和生成网页截图；交互式 CDP、持久登录态及任意网站内嵌尚未实现。 |
+| **Edge Headless 网页工具** | 调用系统 Microsoft Edge 抓取渲染后 DOM、提取正文和生成网页截图；`.35` 起升级为常驻 CDP 实例，支持持久 Cookie 登录态与连续操作同一页面；交互式 click/type/scroll 与用户接管（真实窗口）仍在开发中。 |
 | **原生终端与 SSH 运维** | 自动化脚本支持 `sshpass` 批量操作；需要交互输入密码或运行 Vim/Htop 时，一键无缝唤起系统级 Windows Terminal (`wt.exe`)。 |
 | **真实 Token 用量统计** | 1:1 原版仪表盘：精确统计总输入 (含缓存)、输出 Token、缓存读取量与命中率，按模型展示历史消耗排行榜。 |
 | **图文混排与多模态文件** | 支持从 Windows 资源管理器直接拖拽文件/图片进入窗口，支持 Ctrl+V 粘贴截图，支持文字与附件一同联合发送。 |
