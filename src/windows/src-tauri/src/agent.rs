@@ -120,7 +120,7 @@ pub struct AgentEngine {
     pub skills: Arc<SkillsManager>,
     pub mounts: Arc<MountManager>,
     pub http_client: reqwest::Client,
-    pub execution_lock: Arc<tokio::sync::Mutex<()>>,
+    pub session_locks: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub abort_flag: Arc<AtomicBool>,
     /// Per-turn cancellation flags. Keyed by stream_id so stopping one turn
     /// cannot stop another session's running turn (official mobile model:
@@ -149,7 +149,7 @@ impl AgentEngine {
             skills,
             mounts,
             http_client,
-            execution_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             abort_flag: Arc::new(AtomicBool::new(false)),
             stream_aborts: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
@@ -170,8 +170,10 @@ impl AgentEngine {
                 flag.store(true, Ordering::SeqCst);
             }
         }
-        // 同步杀死沙箱内阻塞中的子进程
+        // 杀死沙箱内阻塞中的子进程
         self.dispatcher.sandbox.stop_all_running_processes().await;
+        // 强制回收正在运行的 CDP 浏览器和等待
+        self.dispatcher.browser.stop_all_loading().await;
     }
 
     fn is_stream_aborted(&self, flag: &AtomicBool) -> bool {
@@ -226,7 +228,14 @@ impl AgentEngine {
         stream_id: &str,
         mut history: Vec<ChatMessage>,
     ) -> Result<Vec<ChatMessage>, String> {
-        let _guard = self.execution_lock.lock().await;
+        // 会话级细粒度并发锁 (对标官方 SessionConcurrencyManager)：
+        // 同一会话内部排队，不同会话完全独立并发执行，彻底解开全局死锁！
+        let sid = config.session_id.clone().unwrap_or_else(|| "default".to_string());
+        let session_lock = {
+            let mut locks = self.session_locks.lock().await;
+            locks.entry(sid.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        let _guard = session_lock.lock().await;
         self.abort_flag.store(false, Ordering::SeqCst);
         // 为本轮注册独立取消标志：停止只作用于该 stream_id，不影响其它运行中的会话。
         let stream_abort = Arc::new(AtomicBool::new(false));
@@ -389,6 +398,7 @@ impl AgentEngine {
                     }
                 }
 
+                // 爱马仕极速流式保鲜：设置长连接与快速响应头
                 let request_body = Value::Object(request_map);
 
                 let _ = app.emit("agent-stream", StreamEvent {
@@ -403,6 +413,8 @@ impl AgentEngine {
                     .post(&target_endpoint)
                     .header("Authorization", format!("Bearer {}", try_key))
                     .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
                     .json(&request_body)
                     .send()
                     .await;

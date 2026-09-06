@@ -357,6 +357,7 @@ async fn abort_agent_turn(state: State<'_, AppState>, stream_id: Option<String>)
         _ => {
             state.agent.abort();
             state.sandbox.stop_all_running_processes().await;
+            state.dispatcher.browser.stop_all_loading().await;
         }
     }
     Ok(())
@@ -425,8 +426,9 @@ fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("rundll32.exe");
-        cmd.args(["url.dll,FileProtocolHandler", &url]);
+        // 使用 cmd /c start 绕过 rundll32 的 DDE/RPC 潜在挂起，立即唤起默认系统浏览器
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/c", "start", "", &url]);
         cmd.creation_flags(0x08000000);
         let _ = cmd.spawn();
     }

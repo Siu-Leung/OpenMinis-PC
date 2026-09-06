@@ -176,6 +176,16 @@ impl BrowserEngine {
         p
     }
 
+    /// 中断所有在途的浏览器页面加载与命令 (对标官方 browserTabPool.stopAllLoading)
+    pub async fn stop_all_loading(&self) {
+        let mut st = self.state.lock().await;
+        if let Some(mut child) = st.child.take() {
+            let _ = child.kill().await;
+        }
+        st.port = 0;
+        st.active_tab_id = None;
+    }
+
     /// 确保常驻 Edge 已启动且 CDP 就绪。幂等；已运行则直接返回端口。
     async fn ensure_started(&self) -> Result<u16, String> {
         // 先在无 await 的作用域内读快照，避免跨 await 持有 std Mutex guard (非 Send)。

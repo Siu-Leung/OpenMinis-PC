@@ -652,7 +652,9 @@ export default function App() {
     return localStorage.getItem("openminis_active_provider_id_v4") || "";
   });
   const [activeModel, setActiveModel] = useState<string>(() => {
-    return localStorage.getItem("openminis_active_model_v4") || "deepseek-chat";
+    // 优先读取本地持久化选中的模型与服务商；若为空或为过期的默认值，自动选取首个有效服务商与模型
+    const storedModel = localStorage.getItem("openminis_active_model_v4");
+    return storedModel && storedModel !== "deepseek-chat" ? storedModel : "";
   });
   const [thinkingLevel, setThinkingLevel] = useState<string>(() => {
     return localStorage.getItem("openminis_thinking_level") || "high";
@@ -928,7 +930,12 @@ export default function App() {
   // 全局彻底屏蔽浏览器默认 Chromium 右键菜单，并实现点击任意空白处取消应用菜单 (解决 Bug 2)
   useEffect(() => {
     const handleGlobalContextMenu = (e: MouseEvent) => {
-      // 在最外层捕获阶段彻底拦截 Chromium 默认右键菜单 (返回、重新加载、检查等)
+      // 若右键发生在输入框或文本域中，放行或展示原生粘贴交互，不粗暴拦截
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) {
+        return;
+      }
+      // 在最外层捕获阶段彻底拦截其余区域的 Chromium 默认右键菜单 (返回、重新加载、检查等)
       e.preventDefault();
     };
     const handleGlobalClick = () => {
@@ -1318,7 +1325,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.37");
+  const [appVersion, setAppVersion] = useState("1.13.39");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -1779,6 +1786,21 @@ export default function App() {
       if (backend && backend.length > 0) {
         setProviders(backend);
         localStorage.removeItem("openminis_providers_v4_clean");
+        // 若当前未选择有效模型，自动对标选择首个可用服务商及其主力模型
+        setActiveModel(prev => {
+          if (prev && backend.some(p => p.models.includes(prev))) return prev;
+          const firstValid = backend.find(p => p.models.length > 0);
+          const nextModel = firstValid ? firstValid.models[0] : "";
+          if (nextModel) localStorage.setItem("openminis_active_model_v4", nextModel);
+          return nextModel;
+        });
+        setActiveProviderId(prev => {
+          if (prev && backend.some(p => p.id === prev)) return prev;
+          const firstValid = backend.find(p => p.models.length > 0) || backend[0];
+          const nextId = firstValid ? firstValid.id : "";
+          if (nextId) localStorage.setItem("openminis_active_provider_id_v4", nextId);
+          return nextId;
+        });
       } else {
         const legacyRaw = localStorage.getItem("openminis_providers_v4_clean");
         const legacy: Provider[] = legacyRaw ? JSON.parse(legacyRaw) : [];
@@ -1964,8 +1986,12 @@ export default function App() {
     if (!promptText && promptAttachments.length === 0) return;
     if (!providersLoaded) return;
 
-    if (loading && !queuedPrompt) {
-      const queuedSessionId = currentSessionIdRef.current ?? currentSessionId ?? null;
+    // 仅当用户在【当前同一个会话】正在生成时继续提交，才进入该会话专属排队！
+    // 跨会话切换完全独立并发，绝不阻断新会话发起任务！
+    const targetSid = sessionIdOverride || currentSessionId;
+    const isTargetSessionRunning = targetSid ? runningSessionIds.includes(targetSid) : loading;
+    if (isTargetSessionRunning && !queuedPrompt) {
+      const queuedSessionId = targetSid ?? currentSessionIdRef.current ?? null;
       const queued: QueuedPrompt = {
         id: crypto.randomUUID(),
         text: promptText,
@@ -2946,9 +2972,16 @@ export default function App() {
 
                   {turn.images && turn.images.length > 0 && (
                     <div className="flex flex-wrap gap-2 max-w-2xl">
-                      {turn.images.map((image, index) => (
-                        <MarkdownImage key={`${image}-${index}`} src={image} alt="浏览器截图" />
-                      ))}
+                      {turn.images.map((image, index) => {
+                        const isGenImage = !image.includes("takeover") && !image.includes("screenshot");
+                        return (
+                          <MarkdownImage
+                            key={`${image}-${index}`}
+                            src={image}
+                            alt={isGenImage ? "AI 生成图片" : "网页截屏快照"}
+                          />
+                        );
+                      })}
                     </div>
                   )}
 
@@ -3088,27 +3121,31 @@ export default function App() {
           )}
 
           <div className="max-w-3xl mx-auto bg-white dark:bg-[#1C1C1E] border border-[#E5E5EA] dark:border-[#2C2C2E] rounded-[26px] px-4 py-2.5 flex flex-col gap-2 focus-within:border-[#0A84FF] shadow-xl min-h-[52px]">
-            {promptQueue.length > 0 && (
-              <div className="space-y-1 border-b border-[#E5E5EA] dark:border-[#2C2C2E] pb-2">
-                {promptQueue.map((queued, index) => (
-                  <div key={queued.id} className="flex items-center gap-2 text-[11px] text-[#8E8E93]">
-                    <span className="shrink-0 font-semibold text-[#0A84FF]">排队 {index + 1}</span>
-                    <span className="flex-1 truncate">{queued.text || `${queued.attachments.length} 个附件`}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        promptQueueRef.current = promptQueueRef.current.filter(item => item.id !== queued.id);
-                        setPromptQueue(promptQueueRef.current);
-                      }}
-                      className="p-0.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
-                      title="取消这条排队消息"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const currentQueue = promptQueue.filter(item => !item.sessionId || item.sessionId === currentSessionId);
+              if (currentQueue.length === 0) return null;
+              return (
+                <div className="space-y-1 border-b border-[#E5E5EA] dark:border-[#2C2C2E] pb-2">
+                  {currentQueue.map((queued, index) => (
+                    <div key={queued.id} className="flex items-center gap-2 text-[11px] text-[#8E8E93]">
+                      <span className="shrink-0 font-semibold text-[#0A84FF]">排队 {index + 1}</span>
+                      <span className="flex-1 truncate">{queued.text || `${queued.attachments.length} 个附件`}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          promptQueueRef.current = promptQueueRef.current.filter(item => item.id !== queued.id);
+                          setPromptQueue(promptQueueRef.current);
+                        }}
+                        className="p-0.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+                        title="取消这条排队消息"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1 border-b border-[#E5E5EA] dark:border-[#2C2C2E] pb-2">
                 {attachments.map(att => (
