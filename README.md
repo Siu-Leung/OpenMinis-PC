@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6.svg?logo=windows&logoColor=white)](#-下载与快速开始)
-[![Release](https://img.shields.io/badge/Release-v1.13.0.32-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.32)
+[![Release](https://img.shields.io/badge/Release-v1.13.0.33-brightgreen.svg?logo=github)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.33)
 [![Build Status](https://img.shields.io/badge/CI-GitHub%20Actions%20Passed-success.svg?logo=githubactions&logoColor=white)](https://github.com/Siu-Leung/OpenMinis-PC/actions)
 
 > **⚠️ 特别声明 / Disclaimer**  
@@ -28,7 +28,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 | 核心维度 | 功能说明 |
 | :--- | :--- |
 | **自备任意模型 (BYOM)** | 支持添加任意 OpenAI 兼容供应商（DeepSeek、OpenAI、Claude、硅基流动、本地 Ollama 等），支持一键自动拉取模型列表。 |
-| **真实 Linux 沙箱** | 基于 Windows 原生 WSL2 的轻量 Alpine Linux 沙箱，Agent 可自由 `apk add`、运行 Python、生成与处理文件。 |
+| **真实 Linux 沙箱** | 基于 Windows 原生 WSL2 的轻量 Alpine Linux 沙箱，Agent 以非特权用户隔离运行，可 `pip install --user`、运行 Python、生成与处理文件；系统包安装仅限宿主修复流程。 |
 | **模型组自动容灾 (Fallback)** | 对齐原版 `Model Groups` 的主模型与备选队列；主模型遇到限流或请求错误时尝试组内后备模型。 |
 | **深度思考模式 (Thinking)** | 支持常见的 `reasoning_content` 与 `reasoning_effort` 接口，带思考计时、折叠显示和强度设置。 |
 | **Edge Headless 网页工具** | 调用系统 Microsoft Edge Headless 抓取渲染后 DOM、提取正文和生成网页截图；交互式 CDP、持久登录态及任意网站内嵌尚未实现。 |
@@ -58,7 +58,9 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 * 后台进程均使用无控制台窗口方式启动，减少黑框闪现。
 
 ### 2. 严苛的零信任沙箱安全隔离
-* 沙箱 `/etc/wsl.conf` 默认禁用自动挂载与 Interop；`/mnt/c` 等 Windows 宿主盘符默认不挂载，阻断 Agent 误删或破坏宿主系统文件；
+* Agent 以非特权沙箱用户执行（非 root），内核级禁止挂载 Windows 宿主盘（`mount -t drvfs` 为 `permission denied`）；
+* 沙箱 `/etc/wsl.conf` 默认禁用自动挂载与 Interop；宿主导出仅限宿主侧授权目录（`.openminis` 与用户配置挂载），挂载点固定于 `/var/minis/`；
+* 执行前路径校验 + 符号链接解析检查，文件工具仅可访问 `/var/minis/`；每次 Agent 轮次前置隔离门禁，检测到漂移即拒绝执行并提示一键修复；
 * 文件写入使用 stdin 流式管道，避免命令行长度限制和 WSL UNC 休眠阻塞；
 * 引入并发调度互斥锁与单轮 20 次工具死循环熔断保护。
 
@@ -75,13 +77,13 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 所有安装包均通过 GitHub Actions 自动化流水线安全构建：
 
-👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.32)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.32)**
+👉 **[前往 GitHub Releases 查看与下载最新版本 (v1.13.0.33)](https://github.com/Siu-Leung/OpenMinis-PC/releases/tag/v1.13.0.33)**
 
 | 安装包文件 | 大小 | 说明 | 快速直链 |
 | :--- | :---: | :--- | :--- |
-| **`OpenMinis_1.13.0.32_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/OpenMinis_1.13.0.32_x64-setup.exe) |
-| **`OpenMinis_1.13.0.32_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/OpenMinis_1.13.0.32_x64_en-US.msi) |
-| **`openminis-windows-v1.13.0.32.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.32/openminis-windows-v1.13.0.32.exe) |
+| **`OpenMinis_1.13.0.33_x64-setup.exe`** | **~3.8 MB** | **标准安装向导版（强烈推荐）** | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.33/OpenMinis_1.13.0.33_x64-setup.exe) |
+| **`OpenMinis_1.13.0.33_x64_en-US.msi`** | **~5.5 MB** | Windows 原生 MSI 安装程序 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.33/OpenMinis_1.13.0.33_x64_en-US.msi) |
+| **`openminis-windows-v1.13.0.33.exe`** | **~15.1 MB** | 绿色单文件便携免安装版，双击即跑 | [点击直接下载](https://github.com/Siu-Leung/OpenMinis-PC/releases/download/v1.13.0.33/openminis-windows-v1.13.0.33.exe) |
 
 ### 2. 沙箱初始化 (仅首次使用)
 
@@ -108,7 +110,7 @@ OpenMinis-PC 将主流大模型供应商和本地 Ollama 接入 Windows 桌面�
 
 ## 开发与版本
 
-- 当前版本：`v1.13.0.32`（OpenMinis Windows 体验版）
+- 当前版本：`v1.13.0.33`（OpenMinis Windows 体验版）
 - [开发规则](DEVELOPMENT_RULES.md)
 - [版本开发日志](docs/devlogs/README.md)
 - [可靠进化报告](docs/OPENMINIS_PC_EVOLUTION_REPORT.md)

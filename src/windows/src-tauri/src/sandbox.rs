@@ -13,6 +13,7 @@ use tokio::time::{timeout, Duration};
 use std::os::windows::process::CommandExt;
 
 const DEFAULT_DISTRO_NAME: &str = "OpenMinisSandbox";
+const SANDBOX_AGENT_USER: &str = "minis";
 const MAX_STDOUT_CHARS: usize = 12000;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -52,6 +53,66 @@ impl SandboxManager {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
+    }
+
+    /// 查询真实隔离状态：interop 配置、非授权 drvfs 挂载、宿主盘根挂载、非 root 用户存在性。
+    /// 返回 (interop_true_count, bad_drvfs_count, mnt_root_mounted, minis_user_exists)。
+    async fn query_isolation_state(&self) -> (u32, u32, bool, bool) {
+        let script = "printf 'CONF:%s\\n' \"$(grep -c 'enabled *= *true' /etc/wsl.conf 2>/dev/null)\"; \
+                      mount 2>/dev/null | awk '/ type drvfs/ { sub(/ type drvfs.*/, \"\"); n=split($0, a, \" on \"); print \"M:\" a[n] }'; \
+                      printf 'MNTROOT:%s\\n' \"$(mount 2>/dev/null | grep -cE ' type drvfs on /mnt/[a-zA-Z]' )\"; \
+                      printf 'MINIS:%s\\n' \"$(id -u minis >/dev/null 2>&1 && echo yes || echo no)\"";
+        let (code, stdout, _stderr) = self.execute_raw_shell(script, 30).await.unwrap_or((-1, String::new(), String::new()));
+        if code != 0 {
+            return (1, 1, true, false); // 无法读取时 fail closed
+        }
+        let mut conf = 1u32;
+        let mut bad_drvfs = 0u32;
+        let mut mnt_root_mounted = false;
+        let mut minis = false;
+        for line in stdout.lines() {
+            if let Some(v) = line.strip_prefix("CONF:") {
+                conf = v.parse().unwrap_or(1);
+            } else if let Some(v) = line.strip_prefix("M:") {
+                // 降权后：仅在 /var/minis/ 下的挂载视为产品授权挂载；/mnt/ 或其它宿主挂载点均为危险
+                if !v.starts_with("/var/minis/") {
+                    bad_drvfs += 1;
+                }
+            } else if let Some(v) = line.strip_prefix("MNTROOT:") {
+                mnt_root_mounted = v.trim() != "0";
+            } else if let Some(v) = line.strip_prefix("MINIS:") {
+                minis = v.trim() == "yes";
+            }
+        }
+        (conf, bad_drvfs, mnt_root_mounted, minis)
+    }
+
+    /// Agent turn 前置门禁：沙箱已安装但发生隔离漂移时 fail closed。
+    pub async fn ensure_sandbox_isolated(&self) -> Result<(), String> {
+        if !self.check_sandbox_ready().await {
+            return Ok(()); // 未安装，放行由初始化流程处理
+        }
+        let (conf_true, bad_drvfs, mnt_root_mounted, minis) = self.query_isolation_state().await;
+        let mut detail: Vec<String> = Vec::new();
+        if conf_true > 0 {
+            detail.push("wsl.conf 存在 enabled = true".to_string());
+        }
+        if bad_drvfs > 0 {
+            detail.push(format!("检测到 {} 个非沙箱目录宿主挂载", bad_drvfs));
+        }
+        if mnt_root_mounted {
+            detail.push("宿主盘符根已被挂载 (/mnt/*)".to_string());
+        }
+        if !minis {
+            detail.push("非特权 Agent 用户缺失".to_string());
+        }
+        if !detail.is_empty() {
+            return Err(format!(
+                "沙箱隔离漂移 ({})，已拒绝执行。请在设置中点击【一键修复沙箱】恢复隔离。",
+                detail.join("; ")
+            ));
+        }
+        Ok(())
     }
 
     /// 检查 WSL 中是否已导入此沙箱镜像
@@ -102,7 +163,7 @@ impl SandboxManager {
         }
     }
 
-    /// 全自动一键初始化 WSL2 沙箱（无需用户打开 PowerShell 敲命令）
+/// 全自动一键初始化 WSL2 沙箱（无需用户打开 PowerShell 敲命令）
     pub async fn auto_initialize(&self, app: &AppHandle) -> Result<(), String> {
         let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 1, "text": "正在检查系统 WSL 环境...", "percent": 10 }));
 
@@ -225,7 +286,8 @@ impl SandboxManager {
         let _ = app.emit("sandbox-init-step", serde_json::json!({ "step": 6, "text": "正在安装 Python 与核心工具箱 (约需 10-20 秒)...", "percent": 90 }));
         let setup_cmd = r#"
 mkdir -p /var/minis/workspace /var/minis/attachments /var/minis/shared /var/minis/offloads /var/minis/memory
-chmod 000 /mnt 2>/dev/null || true
+if ! id minis >/dev/null 2>&1; then adduser -D -h /var/minis -s /bin/sh minis; fi
+chown -R minis:minis /var/minis/workspace /var/minis/attachments /var/minis/offloads /var/minis/memory /var/minis/shared 2>/dev/null || true
 printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > /etc/resolv.conf
 sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories 2>/dev/null || true
 apk update
@@ -243,8 +305,10 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
     }
 
     /// 底层原始 Shell 进程执行（完全静默，无任何控制台黑框窗口）
-    async fn execute_raw_shell(
+    /// 以指定用户运行；内部管理默认 root，Agent 工具路径使用受限用户。
+    async fn execute_raw_shell_as(
         &self,
+        user: &str,
         command: &str,
         timeout_secs: u64,
     ) -> Result<(i32, String, String), String> {
@@ -253,7 +317,7 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
             "-d",
             &self.distro_name,
             "-u",
-            "root",
+            user,
             "--exec",
             "/bin/sh",
             "-c",
@@ -265,7 +329,7 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         let safe_timeout = timeout_secs.clamp(1, 600);
         let timeout_duration = Duration::from_secs(safe_timeout);
 
-        let child = cmd.spawn().map_err(|e| format!("启动沙箱子进程失败: {}", e))?;
+        let child = cmd.spawn().map_err(|e| format!("启动沙箱子进程失败: {e}"))?;
 
         match timeout(timeout_duration, child.wait_with_output()).await {
             Ok(Ok(output)) => {
@@ -274,7 +338,7 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
                 let exit_code = output.status.code().unwrap_or(-1);
                 Ok((exit_code, stdout, stderr))
             }
-            Ok(Err(e)) => Err(format!("命令执行错误: {}", e)),
+            Ok(Err(e)) => Err(format!("命令执行错误: {e}")),
             Err(_) => {
                 let mut kill_cmd = Self::silent_command("wsl");
                 kill_cmd.args(["-d", &self.distro_name, "-u", "root", "--exec", "killall", "-9", "/bin/sh"]);
@@ -284,6 +348,15 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         }
     }
 
+    /// 底层原始 Shell 进程执行，固定 root（仅宿主内部管理用途）。
+    async fn execute_raw_shell(
+        &self,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<(i32, String, String), String> {
+        self.execute_raw_shell_as("root", command, timeout_secs).await
+    }
+
     /// 在沙箱中执行 Shell 命令
     pub async fn execute_shell(
         &self,
@@ -291,11 +364,14 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         timeout_secs: u64,
     ) -> Result<CommandOutput, String> {
         let trimmed = command.trim();
-        if trimmed == "rm -rf /" || trimmed.starts_with("rm -rf /*") {
-            return Err("安全审计拦截: 禁止对系统根目录执行破坏性删除".to_string());
+        if let Err(reason) = reject_agent_command(trimmed) {
+            return Err(reason);
         }
+        // 在受限用户 + 受限运行目录中执行：以非 root 沙箱用户运行，
+        // 阻断挂载宿主盘、写入系统配置等需要 root 的特权操作。
+        let working_cmd = format!("cd /var/minis/workspace && export PATH=\"$HOME/.local/bin:$PATH\" && {}", trimmed);
 
-        let (exit_code, raw_stdout, stderr) = self.execute_raw_shell(command, timeout_secs).await?;
+        let (exit_code, raw_stdout, stderr) = self.execute_raw_shell_as(SANDBOX_AGENT_USER, &working_cmd, timeout_secs).await?;
 
         let (final_stdout, offload_path) = if raw_stdout.chars().count() > MAX_STDOUT_CHARS {
             let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -306,7 +382,7 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
                 "mkdir -p /var/minis/offloads && echo '{}' | base64 -d > '{}'",
                 b64, offload_file
             );
-            let _ = self.execute_raw_shell(&write_cmd, 15).await;
+            let _ = self.execute_raw_shell_as(SANDBOX_AGENT_USER, &write_cmd, 15).await;
 
             let head: String = raw_stdout.chars().take(3000).collect();
             let tail: String = raw_stdout.chars().rev().take(3000).collect::<String>().chars().rev().collect();
@@ -327,11 +403,19 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         })
     }
 
-    /// 读取沙箱文件
+    /// 读取沙箱文件（以受限用户运行，避免 root 读写原语）
     pub async fn read_sandbox_file(&self, path: &str) -> Result<String, String> {
+        validate_sandbox_path(path)?;
         let safe_path = path.replace('\'', "'\\''");
-        let cmd = format!("cat -- '{}'", safe_path);
-        let (exit_code, stdout, stderr) = self.execute_raw_shell(&cmd, 15).await?;
+        // realpath 检查：符号链接解析后必须仍在 /var/minis/ 下
+        let cmd = format!(
+            "rp=$(readlink -f -- '{}'); case \"$rp\" in /var/minis|/var/minis/*) ;; *) echo '__SYMLINK_ESCAPE__' >&2; exit 99 ;; esac; cat -- '{}'",
+            safe_path, safe_path
+        );
+        let (exit_code, stdout, stderr) = self.execute_raw_shell_as(SANDBOX_AGENT_USER, &cmd, 15).await?;
+        if exit_code == 99 {
+            return Err("路径被拒绝: 符号链接逃逸沙箱目录".to_string());
+        }
         if exit_code == 0 {
             Ok(stdout)
         } else {
@@ -384,7 +468,7 @@ finally:
             "-d",
             &self.distro_name,
             "-u",
-            "root",
+            SANDBOX_AGENT_USER,
             "--exec",
             "python3",
             "-c",
@@ -424,18 +508,21 @@ finally:
         data: &[u8],
         append: bool,
     ) -> Result<(), String> {
+        validate_sandbox_path(path)?;
         // 通过 stdin 管道写入，数据不拼接在命令行，支持任意尺寸文件。
+        // 父目录解析后必须仍在 /var/minis/ 下（直接子文件 /var/minis/<f> 亦合法）；
+        // 以受限用户执行，避免 root 写入原语与 mkdir 原语。
         let safe_path = path.replace('\'', "'\\''");
         let op = if append { ">>" } else { ">" };
         let sh_cmd = format!(
-            "mkdir -p \"$(dirname '{}')\" && cat {} '{}'",
-            safe_path, op, safe_path
+            "mkdir -p \"$(dirname '{}')\" && dp=$(readlink -f -- \"$(dirname '{}')\"); case \"$dp\" in /var/minis|/var/minis/*) ;; *) echo '__SYMLINK_ESCAPE__' >&2; exit 99 ;; esac; if [ -e '{}' ] || [ -L '{}' ]; then rp=$(readlink -f -- '{}'); case \"$rp\" in /var/minis|/var/minis/*) ;; *) echo '__SYMLINK_ESCAPE__' >&2; exit 99 ;; esac; fi; cat {} '{}'",
+            safe_path, safe_path, safe_path, safe_path, safe_path, op, safe_path
         );
 
         let mut cmd = Self::silent_command("wsl");
         cmd.args([
             "-d", &self.distro_name,
-            "-u", "root",
+            "-u", SANDBOX_AGENT_USER,
             "--exec", "/bin/sh", "-c", &sh_cmd
         ]);
         cmd.stdin(Stdio::piped());
@@ -477,12 +564,12 @@ finally:
             _ => "exec /bin/sh".to_string(),
         };
 
-        // 尝试唤起 Windows Terminal (wt.exe)
+        // 尝试唤起 Windows Terminal (wt.exe)，终端以受限用户运行（用户可自由交互）
         let wt_result = std::process::Command::new("wt.exe")
             .args([
                 "-w", "0",
                 "--title", "OpenMinis Interactive Terminal",
-                "wsl.exe", "-d", &self.distro_name, "-u", "root", "--", "/bin/sh", "-c", &shell_arg
+                "wsl.exe", "-d", &self.distro_name, "-u", SANDBOX_AGENT_USER, "--", "/bin/sh", "-c", &shell_arg
             ])
             .spawn();
 
@@ -490,7 +577,7 @@ finally:
             std::process::Command::new("cmd.exe")
                 .args([
                     "/c", "start", "OpenMinis Interactive Terminal",
-                    "wsl.exe", "-d", &self.distro_name, "-u", "root", "--", "/bin/sh", "-c", &shell_arg
+                    "wsl.exe", "-d", &self.distro_name, "-u", SANDBOX_AGENT_USER, "--", "/bin/sh", "-c", &shell_arg
                 ])
                 .spawn()
                 .map_err(|e| format!("无法唤起交互终端: {}", e))?;
@@ -585,12 +672,34 @@ finally:
             }
         }
 
+        // 真实隔离状态检测 (interop、非授权挂载、宿主盘根挂载、非 root 用户)
+        let (conf_true, bad_drvfs, mnt_root_mounted, minis) = self.query_isolation_state().await;
+        let isolated = conf_true == 0 && bad_drvfs == 0 && !mnt_root_mounted && minis;
+        let isolation_text = if isolated {
+            "沙箱隔离正常 (interop 关闭, 非特权执行, 无宿主盘挂载)".to_string()
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if conf_true > 0 {
+                parts.push("wsl.conf interop 异常".to_string());
+            }
+            if bad_drvfs > 0 {
+                parts.push(format!("{} 个非沙箱目录宿主挂载", bad_drvfs));
+            }
+            if mnt_root_mounted {
+                parts.push("宿主盘符根已被挂载".to_string());
+            }
+            if !minis {
+                parts.push("非特权用户缺失".to_string());
+            }
+            format!("隔离漂移 ({})，请执行修复", parts.join(", "))
+        };
+
         SandboxDiagnostics {
             is_installed: true,
             distro_state: state,
             distro_name: self.distro_name.clone(),
-            isolation_active: true,
-            isolation_text: "零泄漏 (/mnt 宿主盘已彻底屏蔽)".to_string(),
+            isolation_active: isolated,
+            isolation_text,
         }
     }
 
@@ -600,30 +709,80 @@ finally:
             return Err("沙箱未安装，无法执行修复。请先进行初始化配置。".to_string());
         }
 
-        // 1. 重新注入 /etc/wsl.conf
+        // 1. 重新注入 /etc/wsl.conf（写入与验证分离，避免失败被吞掉）
         let wsl_conf = "[automount]\nenabled = false\nmountFsTab = false\n\n[interop]\nenabled = false\nappendWindowsPath = false\n\n[network]\ngenerateResolvConf = true\n";
         let b64_conf = base64_encode(wsl_conf.as_bytes());
-        let _ = self.execute_raw_shell(&format!("echo '{}' | base64 -d > /etc/wsl.conf", b64_conf), 15).await;
+        let (write_code, write_out, write_err) = self
+            .execute_raw_shell(&format!("echo '{}' | base64 -d > /etc/wsl.conf", b64_conf), 15)
+            .await?;
+        if write_code != 0 {
+            return Err(format!("恢复 wsl.conf 写入失败: {}\n{}", write_out, write_err));
+        }
+        let (check_code, check_out, _) = self
+            .execute_raw_shell("grep -c 'enabled *= *true' /etc/wsl.conf 2>/dev/null || true", 15)
+            .await?;
+        if check_code != 0 {
+            return Err("恢复 wsl.conf 校验失败".to_string());
+        }
+        // 校验输出：无匹配时 grep -c 输出 0（退出码 1 已被 || true 吸收）；解析失败视为 fail closed
+        if check_out.trim().parse::<u32>().unwrap_or(u32::MAX) > 0 {
+            return Err("恢复 wsl.conf 后仍检测到 interop enabled = true".to_string());
+        }
 
-        // 2. 修复基础权限与工作目录
+        // 2. 修复基础权限、工作目录、创建非 root Agent 用户，清理宿主盘符残留
         let repair_cmd = r#"
 mkdir -p /var/minis/workspace /var/minis/attachments /var/minis/shared /var/minis/offloads /var/minis/memory
-chmod 000 /mnt 2>/dev/null || true
-chmod 777 -R /var/minis 2>/dev/null || true
+if ! id minis >/dev/null 2>&1; then adduser -D -h /var/minis -s /bin/sh minis 2>/dev/null || true; fi
+chown -R minis:minis /var/minis/workspace /var/minis/attachments /var/minis/offloads /var/minis/memory 2>/dev/null || true
+rmdir /mnt/c /mnt/d /mnt/f 2>/dev/null || true
 printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > /etc/resolv.conf
 sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories 2>/dev/null || true
 "#;
         let (code, stdout, stderr) = self.execute_raw_shell(repair_cmd, 30).await?;
+        if code != 0 {
+            return Err(format!("修复遇到错误: {}\n{}", stdout, stderr));
+        }
 
-        // 3. 优雅重启实例生效
+        // 3. 重启实例并重新挂载产品目录（workspace/shared），避免宿主同步断链
         self.terminate_sandbox().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        if code == 0 {
-            Ok("沙箱无损诊断与修复完成！已重置 DNS、权限、国内源配置与宿主隔离策略。".to_string())
-        } else {
-            Err(format!("修复遇到错误: {}\n{}", stdout, stderr))
+        let base = Self::get_minis_home();
+        let shared = base.join("shared");
+        let ws = base.join("workspace");
+        let _ = std::fs::create_dir_all(&shared);
+        let _ = std::fs::create_dir_all(&ws);
+        let mut remount_warnings = Vec::new();
+        let remount_probe = format!(
+            "mkdir -p /var/minis/shared /var/minis/workspace && \
+             e1=$(mount -t drvfs '{}' /var/minis/shared 2>&1 || true); \
+             e2=$(mount -t drvfs '{}' /var/minis/workspace 2>&1 || true); \
+             [ -n \"$e1\" ] && echo \"shared: $e1\"; [ -n \"$e2\" ] && echo \"workspace: $e2\"",
+            shared.to_string_lossy(),
+            ws.to_string_lossy()
+        );
+        if let Ok((_, probe_out, _)) = self.execute_raw_shell(&remount_probe, 15).await {
+            for line in probe_out.lines().filter(|line| !line.trim().is_empty()) {
+                remount_warnings.push(format!("工作区重挂载警告: {}", line.trim()));
+            }
         }
+
+        // 4. 验证真实隔离状态，漂移时不允许报成功
+        let (conf_true, bad_drvfs, mnt_root_mounted, minis) = self.query_isolation_state().await;
+        if conf_true > 0 || bad_drvfs > 0 || mnt_root_mounted || !minis {
+            return Err(format!(
+                "修复后隔离验证未通过 (interop={} badmount={} mntroot={} minis={})，请重启电脑后重试",
+                conf_true, bad_drvfs, mnt_root_mounted, minis
+            ));
+        }
+
+        if !remount_warnings.is_empty() {
+            return Ok(format!(
+                "沙箱修复完成，但注意: {}",
+                remount_warnings.join("; ")
+            ));
+        }
+        Ok("沙箱无损诊断与修复完成！已重置 DNS、权限、国内源配置与宿主隔离策略。".to_string())
     }
 
     /// 完全重置沙箱 (销毁旧实例并全新初始化)
@@ -683,7 +842,8 @@ sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/reposi
              mount -t drvfs '{}' /var/minis/workspace 2>/dev/null || true",
             shared_str, ws_str
         );
-        let _ = self.execute_shell(&mount_script, 10).await;
+        // 宿主授权挂载属于系统内部功能，不经过 Agent 命令拦截器
+        let _ = self.execute_raw_shell(&mount_script, 10).await;
         Ok(self.get_diagnostics().await)
     }
 
@@ -693,6 +853,111 @@ sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/reposi
         cmd.args(["--terminate", &self.distro_name]);
         let _ = cmd.output().await;
     }
+}
+
+/// 校验沙箱路径必须位于 /var/minis/ 内，拒绝 `..` 逃逸、裸根访问与其他异常路径。
+pub fn validate_sandbox_path(path: &str) -> Result<(), String> {
+    const ROOT: &str = "/var/minis/";
+    if !path.starts_with(ROOT) || path == ROOT.trim_end_matches('/') || path == ROOT {
+        return Err("路径被拒绝: 仅允许访问 /var/minis/ 下的沙箱文件".to_string());
+    }
+    if path.contains('\0') || path.split('/').any(|part| part == "..") {
+        return Err("路径被拒绝: 包含非法字符或 .. 逃逸".to_string());
+    }
+    Ok(())
+}
+
+/// Agent Shell 命令攻击面拦截：阻断宿主挂载、隔离配置改写、interop 开关与 Windows 进程执行。
+pub fn reject_agent_command(command: &str) -> Result<(), String> {
+    let c = command;
+    let has = |s: &str| c.contains(s);
+
+    // rm 破坏性删除：仅拦截对系统根/系统目录的删除，不误伤 /var/minis 与 /tmp 清理。
+    // 规范化：折叠空白+去引号，按命令分隔符拆段落逐一检查。
+    let normalized: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let unquoted: String = normalized.replace('\'', "\"").replace('"', "");
+    let rm_forms = [
+        "rm-rf",
+        "rm-fr",
+        "rm-Rf", // 大小写变体
+        "rm-r-f",
+        "rm-f-r",
+        "rm-rf--recursive",
+        "rm-f-r--recursive",
+    ];
+    for segment in unquoted.split([';', '|', '&']) {
+        let cleaned: String = segment
+            .replace("--recursive", "")
+            .replace("--no-preserve-root", "");
+        let seg = cleaned.trim_start_matches('-');
+        for form in rm_forms {
+            if seg.starts_with(form) {
+                let after = &seg[form.len()..];
+                let after = after.trim_start_matches('-').replace("recursive", "");
+                if after.is_empty()
+                    || after.starts_with('*')
+                    || after.starts_with("/*")
+                    || after.starts_with("//")
+                    || after.starts_with("/--")
+                    || after == "/"
+                    || after.starts_with("/usr")
+                    || after.starts_with("/etc")
+                    || after.starts_with("/bin")
+                    || after.starts_with("/lib")
+                    || after.starts_with("/proc")
+                    || after.starts_with("/sys")
+                    || after.starts_with("/boot")
+                    || (after.starts_with('/') && after.contains('*') && !after.starts_with("/var"))
+                {
+                    return Err("安全拦截: 禁止对系统根目录执行破坏性删除".to_string());
+                }
+            }
+        }
+    }
+
+    if has("mount") && has("drvfs") {
+        return Err("安全拦截: 禁止挂载 Windows 宿主盘 (drvfs)".to_string());
+    }
+    if has("umount") {
+        return Err("安全拦截: 禁止卸载挂载点".to_string());
+    }
+    if has("/etc/wsl.conf") {
+        return Err("安全拦截: 禁止查看或修改沙箱隔离配置".to_string());
+    }
+    if has("binfmt_misc") || has("WSLInterop") {
+        return Err("安全拦截: 禁止修改 interop 开关".to_string());
+    }
+    // URL 含 /mnt/ 属正常抓取场景；仅拦截本地路径访问
+    let is_url = c.contains("http://") || c.contains("https://") || c.contains("www.");
+    if has("/mnt/") && !is_url {
+        return Err("安全拦截: 禁止访问宿主盘符挂载点".to_string());
+    }
+    // 编码执行形式：base64/python 解码后 pipe 给 shell 会绕过关键字检查（基于去空白规范化）
+    let lower = c.to_ascii_lowercase();
+    let norm_lower: String = normalized.to_ascii_lowercase();
+    if (norm_lower.contains("base64-d|sh")
+        || norm_lower.contains("base64-d|bash")
+        || norm_lower.contains("base64-d|/bin/sh")
+        || norm_lower.contains("base64--decode|sh")
+        || norm_lower.contains("base64--decode|bash")
+        || norm_lower.contains("base64--decode|/bin/sh"))
+        || lower.contains("os.system") && lower.contains("b64decode")
+        || lower.contains("subprocess.call") && lower.contains("b64decode")
+        || lower.contains("os.system") && lower.contains("base64")
+    {
+        return Err("安全拦截: 禁止编码后执行 shell 命令".to_string());
+    }
+    if ["cmd.exe", "powershell.exe", "pwsh.exe", "explorer.exe", "reg.exe", "sc.exe", "wsl.exe", "rundll32.exe", "mshta.exe", "cscript.exe", "wscript.exe"]
+        .iter()
+        .any(|p| lower.contains(p))
+        || lower.contains("powershell ")
+        || lower.contains("pwsh ")
+        || lower.contains("cmd /c ")
+        || lower.contains("cmd /k ")
+    {
+        return Err("安全拦截: 禁止在沙箱内执行 Windows 进程".to_string());
+    }
+    Ok(())
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
@@ -746,4 +1011,77 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_path_allows_var_minis_files() {
+        assert!(validate_sandbox_path("/var/minis/workspace/a.py").is_ok());
+        assert!(validate_sandbox_path("/var/minis/attachments/x.png").is_ok());
+        assert!(validate_sandbox_path("/var/minis/memory/GLOBAL.md").is_ok());
+    }
+
+    #[test]
+    fn validate_path_rejects_escape_and_system_paths() {
+        for path in [
+            "/etc/wsl.conf",
+            "/var/minis/../etc/wsl.conf",
+            "/var/minis/attachments/../../etc/passwd",
+            "C:\\Users\\Public\\a.txt",
+            "/var/minis/",
+            "/proc/sys/fs/binfmt_misc/register",
+            "/mnt/c/Users/x",
+        ] {
+            assert!(validate_sandbox_path(path).is_err(), "accepted {path}");
+        }
+    }
+
+    #[test]
+    fn command_rejector_blocks_host_escape_chains() {
+        for cmd in [
+            "mount -t drvfs C: /mnt/c",
+            "umount /mnt/c",
+            "echo 'enabled = true' > /etc/wsl.conf",
+            "cat /etc/wsl.conf",
+            "echo 0 > /proc/sys/fs/binfmt_misc/register",
+            "cmd.exe /c whoami",
+            "powershell.exe -NoProfile -Command Get-Clipboard",
+            "ls /mnt/c/Users",
+            "rm -rf /",
+            "rm -rf  /*",
+            "rm -rf/*",
+            "rm -rf --recursive /",
+            "rm -rf \"/\"",
+            "rm -f -r /",
+            "a; rm -rf /",
+            "rm -rf / ; echo hi",
+            "echo aGVsbG8= | base64 -d | sh",
+        ] {
+            assert!(reject_agent_command(cmd).is_err(), "allowed {cmd}");
+        }
+    }
+
+    #[test]
+    fn command_rejector_allows_normal_agent_work() {
+        for cmd in [
+            "apk add python3",
+            "python3 -c \"print(1)\"",
+            "cp a.py /var/minis/workspace/",
+            "curl -s https://example.com",
+            "git status",
+            "rm -rf /var/minis/workspace/build",
+            "rm -rf /tmp/xyz",
+            "rm -rf /var/minis/offloads/old",
+            "rm -rf /var/minis/data_*.csv",
+            "echo drvfs",
+            "grep drvfs /file",
+            "curl -s https://example.com/mnt/page",
+            "python3 -c \"os.system('ls')\"",
+        ] {
+            assert!(reject_agent_command(cmd).is_ok(), "blocked {cmd}");
+        }
+    }
 }

@@ -697,7 +697,7 @@ async fn read_image_data_url(path_or_url: String) -> Result<String, String> {
             format!("/var/minis/attachments/{}", clean)
         };
         let mut cmd = std::process::Command::new("wsl");
-        cmd.args(["-d", "OpenMinisSandbox", "-u", "root", "base64", "-w", "0", &wsl_subpath]);
+        cmd.args(["-d", "OpenMinisSandbox", "-u", "minis", "base64", "-w", "0", &wsl_subpath]);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;

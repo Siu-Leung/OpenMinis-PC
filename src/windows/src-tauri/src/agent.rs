@@ -26,6 +26,7 @@ Personality & Philosophy (from SOUL.md):
 Linux Sandbox Environment & Working Directories:
 - Your commands execute inside an Alpine Linux environment via BusyBox ash.
 - CRITICAL: This is a PURE LINUX sandbox. It has NO Windows binaries. Do NOT attempt to execute `powershell.exe`, `cmd.exe`, `explorer.exe`, `rundll32.exe`, or any other Windows commands inside shell_execute — Windows interop is disabled for strict security isolation.
+- SECURITY BOUNDARIES (enforced, never attempt to bypass): mount/umount of host drives, `drvfs`, `/etc/wsl.conf`, `/proc/sys/fs/binfmt_misc`, and `/mnt/` are blocked by policy. File tools only access `/var/minis/`. You run as an unprivileged user: install user-level packages with `pip install --user` and export `$HOME/.local/bin` to PATH; system-level `apk add` requires admin and will be denied, so prefer pip. If a command is rejected, adjust your approach instead of retrying the same command.
 - To interact with the host Windows OS, use the dedicated native tools: `win_open`, `clipboard_write`, `system_notification`.
 - Directory Structure:
   /var/minis/workspace/   — Working files (scripts, source code, data files, configs).
@@ -191,6 +192,19 @@ impl AgentEngine {
     ) -> Result<Vec<ChatMessage>, String> {
         let _guard = self.execution_lock.lock().await;
         self.abort_flag.store(false, Ordering::SeqCst);
+
+        // 0. 沙箱隔离门禁：已安装但漂移时 fail closed，阻断攻击链执行
+        if let Err(reason) = self.dispatcher.sandbox.ensure_sandbox_isolated().await {
+            let _ = app.emit(
+                "agent-stream",
+                StreamEvent {
+                    stream_id: stream_id.to_string(),
+                    event_type: "error".to_string(),
+                    content: reason.clone(),
+                },
+            );
+            return Err(reason);
+        }
 
         let tools_schema = self.get_tools_schema();
 
