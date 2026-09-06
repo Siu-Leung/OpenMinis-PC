@@ -146,6 +146,24 @@ impl BrowserEngine {
         let _ = self
             .cdp_command(&ws_url, "Page.navigate", serde_json::json!({ "url": url }))
             .await;
+
+        // 真实唤起宿主机可见 Edge 浏览器窗口，连接相同 profile 与 URL，供用户直接交互操作
+        let profile_str = Self::browser_profile_dir().to_string_lossy().to_string();
+        let mut visible_cmd = std::process::Command::new(Self::edge_path());
+        visible_cmd.args([
+            &format!("--user-data-dir={}", profile_str),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-features=msEdgeSyncConfirmationDialog",
+            &url,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            visible_cmd.creation_flags(0x08000000);
+        }
+        let _ = visible_cmd.spawn();
+
         Ok(self.runtime_snapshot().await)
     }
 

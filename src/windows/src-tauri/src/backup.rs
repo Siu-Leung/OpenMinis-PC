@@ -155,13 +155,13 @@ pub fn create_backup(options: BackupOptions) -> Result<String, String> {
         let app_data = directories::ProjectDirs::from("com", "openminis", "OpenMinis")
             .map(|d| d.data_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("data"));
-        let sess_src = app_data.join("sessions");
-        if sess_src.exists() {
-            copy_dir_all(&sess_src, &temp_staging.join("sessions")).ok();
+        let sess_dir = app_data.join("sessions");
+        if sess_dir.exists() {
+            copy_dir_all(&sess_dir, &temp_staging.join("sessions")).ok();
         }
-        let db_src = app_data.join("sessions_db.json");
+        let db_src = app_data.join("sessions.json");
         if db_src.exists() {
-            fs::copy(&db_src, temp_staging.join("sessions_db.json")).ok();
+            fs::copy(&db_src, temp_staging.join("sessions.json")).ok();
         }
     }
 
@@ -294,9 +294,14 @@ pub fn restore_backup(file_path: &str) -> Result<RestoreSummary, String> {
         copy_dir_all(&sess_dir, &app_data.join("sessions")).ok();
         restored.push("历史对话".to_string());
     }
-    let db_src = temp_root.join("sessions_db.json");
+    let db_src = temp_root.join("sessions.json");
     if db_src.exists() {
-        fs::copy(&db_src, app_data.join("sessions_db.json")).ok();
+        fs::copy(&db_src, app_data.join("sessions.json")).ok();
+    } else {
+        let legacy_db_src = temp_root.join("sessions_db.json");
+        if legacy_db_src.exists() {
+            fs::copy(&legacy_db_src, app_data.join("sessions.json")).ok();
+        }
     }
 
     // 5. 恢复 model groups

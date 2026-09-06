@@ -160,8 +160,8 @@ impl AgentEngine {
         self.abort_flag.store(true, Ordering::SeqCst);
     }
 
-    /// 精确中断指定 stream_id 的生成轮次
-    pub fn abort_stream(&self, stream_id: &str) {
+    /// 精确中断指定 stream_id 的生成轮次 (并协同中断沙箱运行中的进程，对标官方 stopCurrentCommand)
+    pub async fn abort_stream(&self, stream_id: &str) {
         if stream_id.trim().is_empty() {
             return;
         }
@@ -170,6 +170,8 @@ impl AgentEngine {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        // 同步杀死沙箱内阻塞中的子进程
+        self.dispatcher.sandbox.stop_all_running_processes().await;
     }
 
     fn is_stream_aborted(&self, flag: &AtomicBool) -> bool {

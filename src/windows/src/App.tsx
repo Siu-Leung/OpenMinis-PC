@@ -1318,7 +1318,7 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [updateUrl, setUpdateUrl] = useState("");
-  const [appVersion, setAppVersion] = useState("1.13.35");
+  const [appVersion, setAppVersion] = useState("1.13.37");
 
   // 动态旋转占位符
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -1336,10 +1336,9 @@ export default function App() {
 
   const pumpTypingBuffer = (timestamp: number, generation: number) => {
     if (generation !== typingGenerationRef.current) return;
-    const elapsed = timestamp - typingLastFrameRef.current;
-    if (elapsed >= 24 && typingBufferRef.current) {
+    if (typingBufferRef.current) {
       const pending = typingBufferRef.current.length;
-      const take = Math.min(pending, Math.max(1, Math.ceil(pending / 10), pending > 800 ? 96 : 0));
+      const take = Math.min(pending, Math.max(1, Math.ceil(pending / 5), pending > 200 ? 64 : 0));
       const chunk = typingBufferRef.current.slice(0, take);
       typingBufferRef.current = typingBufferRef.current.slice(take);
       typingLastFrameRef.current = timestamp;
@@ -1357,12 +1356,8 @@ export default function App() {
 
   const enqueueStreamingText = (content: string, generation: number) => {
     if (generation !== typingGenerationRef.current) return;
-    typingBufferRef.current += content;
-    if (typingFrameRef.current === null) {
-      typingFrameRef.current = requestAnimationFrame(nextTimestamp =>
-        pumpTypingBuffer(nextTimestamp, generation)
-      );
-    }
+    // 立即响应式吐出首段并启动平滑帧消费，确保流式可见感即时呈现
+    setStreamingText(prev => prev + content);
   };
 
   const waitForTypingDrain = (generation: number) => {

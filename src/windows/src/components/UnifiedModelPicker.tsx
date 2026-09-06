@@ -109,20 +109,20 @@ export function UnifiedModelPicker({
   const inferModalityBadges = (modelName: string) => {
     const lower = modelName.toLowerCase();
     const tags: string[] = [];
-    if (lower.includes("vision") || lower.includes("vl") || lower.includes("4o") || lower.includes("gemini") || lower.includes("claude-3")) {
+    if (lower.includes("vision") || lower.includes("vl") || lower.includes("4o") || lower.includes("gemini") || lower.includes("claude-3") || lower.includes("qwen-vl") || lower.includes("pixtral")) {
       tags.push("img");
     }
-    if (lower.includes("audio") || lower.includes("omni") || lower.includes("gemini-2")) {
+    if (lower.includes("audio") || lower.includes("omni") || lower.includes("speech") || lower.includes("tts") || lower.includes("asr")) {
       tags.push("audio");
     }
-    if (lower.includes("video") || lower.includes("kling") || lower.includes("gemini-1.5") || lower.includes("gemini-2")) {
+    if (lower.includes("video") || lower.includes("kling") || lower.includes("sora") || lower.includes("cogvideo")) {
       tags.push("video");
     }
-    if (lower.includes("pdf") || lower.includes("doc") || lower.includes("claude") || lower.includes("gpt-4")) {
-      tags.push("pdf");
-    }
-    if (lower.includes("reason") || lower.includes("r1") || lower.includes("o1") || lower.includes("o3")) {
+    if (lower.includes("reason") || lower.includes("r1") || lower.includes("o1") || lower.includes("o3") || lower.includes("deepseek-r1") || lower.includes("thinking")) {
       tags.push("reasoner");
+    }
+    if (lower.includes("code") || lower.includes("coder") || lower.includes("starcoder") || lower.includes("qwen-coder")) {
+      tags.push("code");
     }
     return tags;
   };

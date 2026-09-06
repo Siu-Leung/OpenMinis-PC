@@ -349,12 +349,15 @@ async fn run_agent_turn(
 }
 
 #[tauri::command]
-fn abort_agent_turn(state: State<'_, AppState>, stream_id: Option<String>) -> Result<(), String> {
+async fn abort_agent_turn(state: State<'_, AppState>, stream_id: Option<String>) -> Result<(), String> {
     match stream_id {
         // 精确中断某一轮流；未匹配到则不误伤其它正在运行的轮次。
-        Some(stream_id) if !stream_id.trim().is_empty() => state.agent.abort_stream(&stream_id),
+        Some(stream_id) if !stream_id.trim().is_empty() => state.agent.abort_stream(&stream_id).await,
         // 兼容旧调用：仅在无法识别 stream_id 时回退为全局中断。
-        _ => state.agent.abort(),
+        _ => {
+            state.agent.abort();
+            state.sandbox.stop_all_running_processes().await;
+        }
     }
     Ok(())
 }
@@ -1085,7 +1088,7 @@ async fn test_model_latency(
     let resp = req.json(&body).send().await.map_err(|e| format!("请求失败: {}", e))?;
     let elapsed = start.elapsed().as_millis() as u64;
     let status = resp.status();
-    if status.is_success() || status.as_u16() == 400 || status.as_u16() == 429 {
+    if status.is_success() {
         Ok(elapsed)
     } else {
         let err = resp.text().await.unwrap_or_default();

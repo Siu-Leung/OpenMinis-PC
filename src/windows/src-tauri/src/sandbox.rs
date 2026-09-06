@@ -457,6 +457,13 @@ pip install --break-system-packages beautifulsoup4 requests 2>/dev/null || true
         Ok(())
     }
 
+    /// 强制终止沙箱内所有正在运行的 Agent 命令与用户进程 (对标官方 ISHExecutionCoordinator.stopAllNonisolated)
+    pub async fn stop_all_running_processes(&self) {
+        let mut kill_cmd = Self::silent_command("wsl");
+        kill_cmd.args(["-d", &self.distro_name, "-u", "root", "--exec", "killall", "-9", "/bin/sh", "python3", "curl", "busybox"]);
+        let _ = kill_cmd.output().await;
+    }
+
     /// 底层原始 Shell 进程执行（完全静默，无任何控制台黑框窗口）
     /// 以指定用户运行；内部管理默认 root，Agent 工具路径使用受限用户。
     async fn execute_raw_shell_as(

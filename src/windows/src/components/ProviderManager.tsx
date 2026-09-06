@@ -502,6 +502,12 @@ export function ProviderManager({
                   </button>
                 </div>
 
+                {/* 实时 URL 预览 (对标原版 effectiveBaseURL) */}
+                <div className="px-3 py-2 rounded-xl bg-[#F2F2F7] dark:bg-[#141416] border border-[#E5E5EA] dark:border-[#2C2C2E] text-[11px] font-mono text-[#8E8E93]">
+                  <span className="text-[#0A84FF] font-semibold">请求端点: </span>
+                  <span>{normalizeProviderUrl(editingProvider.provider_url, editingProvider.auto_append_v1)}/chat/completions</span>
+                </div>
+
                 {/* 添加自定义模型 */}
                 <div className="flex items-center gap-2 pt-1">
                   <input
